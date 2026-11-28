@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.11'
+VERSI = 'v4.12'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -2521,3 +2521,104 @@ s = patch(s, r'(const auto& stData = \*reinterpret_cast<SV::ServerInfoPacket\*>\
             if(controlPacketPtr->length != sizeof(stData)) { FLog("[sv:err] serverInfo ditolak: panjang %d, seharusnya %d", (int)controlPacketPtr->length, (int)sizeof(stData)); return false; }""", 'voice diag serverinfo len')
 wr(p, s)
 print('OK  v4.11: diagnosa paket voice (222 / serverInfo)')
+
+# ============================================================ BAGIAN 37 (v4.12)
+# (a) FPS: log v4.11 -> CEntity_Render_hook 36-52% + CObjectPool::FindObjectFromGtaPtr 5-20% dari waktu render thread
+#     saat frame drop. Penyebab: tiap entity yang dirender memanggil GetObjectFromGtaPtr (scan linear 1000 slot) lalu
+#     loop semua RemoveBuilding + akar kuadrat jarak. Perbaikan: cek model dulu (murah), lookup objek pakai hash map.
+# (b) Voice: Timer::Tick() tidak pernah dipanggil -> Timer::Get() selalu 0 -> keepalive UDP tidak pernah dikirim
+#     -> server tidak membalas pluginInit -> tidak pernah Connected. Timer::Get() sekarang membaca jam langsung.
+p = S + '/voice_new/include/util/Timer.cpp'
+s = rd(p)
+s = patch(s, r'Timer::time_t Timer::Get\(\) noexcept\s*\{.*?\n\}',
+r'''Timer::time_t Timer::Get() noexcept
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>
+           (std::chrono::steady_clock::now().time_since_epoch()).count();
+}''', 'voice Timer::Get jam langsung')
+wr(p, s)
+
+p = S + '/net/objectpool.h'
+s = rd(p)
+s = patch(s, r'#pragma once\n', '#pragma once\n#include <unordered_map>\n', 'objectpool include map')
+s = patch(s, r'CObject \*GetObjectFromGtaPtr\(CEntityGTA \*pGtaObject\)\s*\{.*?return 0;\s*\}',
+r'''CObject *GetObjectFromGtaPtr(CEntityGTA *pGtaObject)
+    {
+        return LookupGtaPtr((const void*)pGtaObject);
+    }
+
+    CObject* LookupGtaPtr(const void* p);
+    void MarkMapDirty() { m_bMapDirty = true; }''', 'objectpool GetObjectFromGtaPtr O(1)')
+s = patch(s, r'private:\n\tint\s+m_iObjectCount;',
+r'''private:
+	std::unordered_map<const void*, CObject*> m_GtaMap;
+	bool		m_bMapDirty = true;
+	int			m_iObjectCount;''', 'objectpool map member')
+wr(p, s)
+
+p = S + '/net/objectpool.cpp'
+s = rd(p)
+s = patch(s, r'bool CObjectPool::New\(OBJECTID ObjectID, int iModel, CVector vecPos, CVector vecRot, float fDrawDistance\)\n\{',
+r'''bool CObjectPool::New(OBJECTID ObjectID, int iModel, CVector vecPos, CVector vecRot, float fDrawDistance)
+{
+	m_bMapDirty = true;''', 'objectpool New dirty')
+s = patch(s, r'bool CObjectPool::Delete\(OBJECTID ObjectID\)\n\{',
+r'''bool CObjectPool::Delete(OBJECTID ObjectID)
+{
+	m_bMapDirty = true;''', 'objectpool Delete dirty')
+s = patch(s, r'(\tm_bObjectSlotState\[ObjectID\] = true;\n)(\treturn true;)',
+r'''\1\tm_bMapDirty = true;
+\2''', 'objectpool New dirty 2') if False else s
+s = patch(s, r'CObject\* CObjectPool::FindObjectFromGtaPtr\(CPhysical\* pGtaObject\)\n\{.*?\n\}\n',
+r'''CObject* CObjectPool::LookupGtaPtr(const void* p)
+{
+	if (!p) return nullptr;
+	if (m_bMapDirty)
+	{
+		m_GtaMap.clear();
+		for (OBJECTID i = 0; i < MAX_OBJECTS; i++)
+			if (m_pObjects[i] && m_pObjects[i]->m_pEntity)
+				m_GtaMap[(const void*)m_pObjects[i]->m_pEntity] = m_pObjects[i];
+		m_bMapDirty = false;
+	}
+	auto it = m_GtaMap.find(p);
+	return it == m_GtaMap.end() ? nullptr : it->second;
+}
+
+CObject* CObjectPool::FindObjectFromGtaPtr(CPhysical* pGtaObject)
+{
+	return LookupGtaPtr((const void*)pGtaObject);
+}
+''', 'objectpool Find O(1)')
+# New(): m_pEntity terisi di konstruktor, jadi tandai dirty lagi setelah objek dibuat
+s = patch(s, r'(if \(!m_pObjects\[ObjectID\]\) return false;\n)', r'''if (!m_pObjects[ObjectID]) return false;
+	m_bMapDirty = true;
+''', 'objectpool New dirty setelah buat')
+wr(p, s)
+
+p = S + '/game/hooks.cpp'
+s = rd(p)
+s = patch(s, r'if\(iBuildingToRemoveCount > 1\)\n\s*\{\n\s*if\(pEntity && \*\(uintptr_t\*\)pEntity != g_libGTASA\+\(VER_x32 \? 0x667D18:0x8300A0\) && !pNetGame->GetObjectPool\(\)->GetObjectFromGtaPtr\(pEntity\)\)\n\s*\{\n\s*for \(auto &entry : RemoveBuildingData\)\n\s*\{.*?return;\n\s*\}\n\s*\}\n\s*\}\n\s*\}\n\s*\}\n',
+r'''if(iBuildingToRemoveCount > 1 && pEntity && *(uintptr_t*)pEntity != g_libGTASA+(VER_x32 ? 0x667D18:0x8300A0))
+    {
+        const unsigned short acroModel = (unsigned short)pEntity->GetModelId();
+        for (auto &entry : RemoveBuildingData)
+        {
+            if (entry.usModelIndex != acroModel) continue;
+            const float dx = entry.vecPos.x - pEntity->GetMatrix().m_pos.x;
+            const float dy = entry.vecPos.y - pEntity->GetMatrix().m_pos.y;
+            const float dz = entry.vecPos.z - pEntity->GetMatrix().m_pos.z;
+            if (dx*dx + dy*dy + dz*dz <= entry.fRange * entry.fRange)
+            {
+                if (pNetGame && !pNetGame->GetObjectPool()->GetObjectFromGtaPtr(pEntity))
+                {
+                    pEntity->m_bUsesCollision = 0;
+                    pEntity->m_bCollisionProcessed = 0;
+                    return;
+                }
+            }
+        }
+    }
+''', 'CEntity_Render_hook cepat')
+wr(p, s)
+print('OK  v4.12: voice Timer diperbaiki, lookup objek O(1), CEntity_Render_hook cek model dulu')
