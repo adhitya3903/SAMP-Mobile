@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.12'
+VERSI = 'v4.13'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -2622,3 +2622,121 @@ r'''if(iBuildingToRemoveCount > 1 && pEntity && *(uintptr_t*)pEntity != g_libGTA
 ''', 'CEntity_Render_hook cepat')
 wr(p, s)
 print('OK  v4.12: voice Timer diperbaiki, lookup objek O(1), CEntity_Render_hook cek model dulu')
+
+# ============================================================ BAGIAN 38 (v4.13)
+# (a) Sampler: catat rantai pemanggil (frame-pointer arm64 / LR arm32) dan laporkan SIAPA yang memanggil fungsi libc yang menunggu
+#     (syscall/read/nanosleep ~28% di /ds2) -> tahu apakah menunggu GPU (eglSwapBuffers/driver), mutex streaming, atau limiter.
+# (b) Watchdog: kalau thread render tidak menggambar frame >=3 dtk, tulis "FREEZE:" + sampel di mana macetnya (untuk freeze Central).
+# (c) Spawn(): log tiap langkah supaya ketahuan langkah mana yang macet.
+p = S + '/game/hooks.cpp'
+s = rd(p)
+s = patch(s, r'static volatile int g_acroSampN = 0;\n',
+r'''static volatile int g_acroSampN = 0;
+static volatile uintptr_t g_acroCall[4096][5];
+static volatile uint32_t g_acroFrames = 0;
+''', 'sampler array pemanggil')
+s = patch(s, r'    int n = g_acroSampN;\n    if \(n < 4096\) \{ g_acroSamp\[n\] = pc; g_acroSampN = n \+ 1; \}\n\}',
+r'''    int n = g_acroSampN;
+    if (n < 4096)
+    {
+        uintptr_t c[5] = { 0, 0, 0, 0, 0 };
+#if defined(__aarch64__)
+        uintptr_t fp = (uintptr_t)uc->uc_mcontext.regs[29], sp = (uintptr_t)uc->uc_mcontext.sp;
+        c[0] = (uintptr_t)uc->uc_mcontext.regs[30];
+        for (int k = 1; k < 5; k++)
+        {
+            if ((fp & 15) || fp < sp || fp > sp + (8u << 20)) break;
+            uintptr_t nx = ((uintptr_t*)fp)[0], ret = ((uintptr_t*)fp)[1];
+            c[k] = ret;
+            if (nx <= fp) break;
+            fp = nx;
+        }
+#else
+        c[0] = (uintptr_t)uc->uc_mcontext.arm_lr;
+#endif
+        for (int k = 0; k < 5; k++) g_acroCall[n][k] = c[k];
+        g_acroSamp[n] = pc; g_acroSampN = n + 1;
+    }
+}''', 'handler rantai pemanggil')
+s = patch(s, r'static void acroSampStart\(\)\n\{', 'static void acroSampReport();\nstatic void acroSampStart()\n{', 'forward decl report')
+s = patch(s, r'    FLog\("SAMPEL: sampler PC thread render aktif \(8 ms\)"\);\n\}',
+r'''    std::thread([]() {
+        uint32_t last = g_acroFrames; int stall = 0;
+        for (;;)
+        {
+            sleep(1);
+            uint32_t c = g_acroFrames;
+            if (c == last) { stall++; if (stall == 3 || stall == 8) { FLog("FREEZE: thread render tidak menggambar frame %d dtk (kalau sedang loading = normal)", stall); acroSampReport(); } }
+            else stall = 0;
+            last = c;
+        }
+    }).detach();
+    FLog("SAMPEL: sampler PC thread render aktif (8 ms) + watchdog freeze");
+}''', 'watchdog freeze')
+s = patch(s, r'    int n = g_acroSampN; if \(n > 4096\) n = 4096;\n    static uintptr_t snap\[4096\];\n    for \(int i = 0; i < n; i\+\+\) snap\[i\] = g_acroSamp\[i\];',
+r'''    int n = g_acroSampN; if (n > 4096) n = 4096;
+    static uintptr_t snap[4096];
+    static uintptr_t callSnap[4096][5];
+    for (int i = 0; i < n; i++) { snap[i] = g_acroSamp[i]; for (int k = 0; k < 5; k++) callSnap[i][k] = g_acroCall[i][k]; }''', 'report snapshot pemanggil')
+s = patch(s, r'    top\(funcs, "SAMPEL fungsi", 7\);\n\}',
+r'''    top(funcs, "SAMPEL fungsi", 7);
+    {
+        // untuk sampel yang berhenti di libc (menunggu), cari pemanggil pertama di luar libc
+        std::map<std::string, int> callers; int nl = 0;
+        for (int i = 0; i < n; i++)
+        {
+            Dl_info di; memset(&di, 0, sizeof di);
+            if (!(dladdr((void*)snap[i], &di) && di.dli_fname && strstr(di.dli_fname, "libc.so"))) continue;
+            nl++;
+            std::string who = "(tidak terlacak)";
+            for (int k = 0; k < 5; k++)
+            {
+                uintptr_t a = callSnap[i][k]; if (!a) break;
+                Dl_info d2; memset(&d2, 0, sizeof d2);
+                if (!dladdr((void*)a, &d2) || !d2.dli_fname) continue;
+                if (strstr(d2.dli_fname, "libc.so")) continue;
+                const char* b = strrchr(d2.dli_fname, '/'); b = b ? b + 1 : d2.dli_fname;
+                char tmp[200];
+                if (d2.dli_sname) snprintf(tmp, sizeof tmp, "%s!%s", b, d2.dli_sname);
+                else snprintf(tmp, sizeof tmp, "%s+0x%lx", b, (unsigned long)(a - (uintptr_t)d2.dli_fbase));
+                who = tmp; break;
+            }
+            callers[who]++;
+        }
+        if (nl >= 20)
+        {
+            std::vector<std::pair<int, std::string>> v;
+            for (auto& kv : callers) v.push_back({ kv.second, kv.first });
+            std::sort(v.begin(), v.end(), [](const std::pair<int, std::string>& a, const std::pair<int, std::string>& b) { return a.first > b.first; });
+            char ln[600]; int l = snprintf(ln, sizeof ln, "SAMPEL menunggu-libc=%d%% dipanggil oleh:", nl * 100 / n);
+            for (int i = 0; i < (int)v.size() && i < 5; i++) l += snprintf(ln + l, sizeof ln - l, " %s=%d%%", v[i].second.c_str(), v[i].first * 100 / n);
+            FLog("%s", ln);
+        }
+    }
+}''', 'report pemanggil libc')
+s = patch(s, r'(    if \(!s_acroSampOn\) \{ s_acroSampOn = true; acroSampStart\(\); \}\n)',
+r'''    if (!s_acroSampOn) { s_acroSampOn = true; acroSampStart(); }
+    g_acroFrames++;
+''', 'hitung frame')
+wr(p, s)
+
+p = S + '/net/localplayer.cpp'
+s = rd(p)
+s = patch(s, r'(\tCCamera::SetBehindPlayer\(\);\n\tpGame->DisplayHUD\(true\);)', r'''\tFLog("SPAWN: mulai (skin=%d)", (int)m_SpawnInfo.iSkin);
+	CCamera::SetBehindPlayer();
+	pGame->DisplayHUD(true);''', 'spawn log 1') if False else s
+s = patch(s, r'(\tpGame->RefreshStreamingAt\(m_SpawnInfo\.vecPos\.x, m_SpawnInfo\.vecPos\.y\);\n)',
+r'''	FLog("SPAWN: mulai, skin=%d pos=%.0f,%.0f,%.0f", (int)m_SpawnInfo.iSkin, m_SpawnInfo.vecPos.x, m_SpawnInfo.vecPos.y, m_SpawnInfo.vecPos.z);
+	pGame->RefreshStreamingAt(m_SpawnInfo.vecPos.x, m_SpawnInfo.vecPos.y);
+	FLog("SPAWN: streaming di-refresh");
+''', 'spawn log refresh')
+s = patch(s, r'(\tm_pPlayerPed->RestartIfWastedAt\(&m_SpawnInfo\.vecPos, m_SpawnInfo\.fRotation\);\n)\tm_pPlayerPed->SetModelIndex\(m_SpawnInfo\.iSkin\);\n', r'''	m_pPlayerPed->RestartIfWastedAt(&m_SpawnInfo.vecPos, m_SpawnInfo.fRotation);
+	FLog("SPAWN: restart-if-wasted selesai");
+	m_pPlayerPed->SetModelIndex(m_SpawnInfo.iSkin);
+	FLog("SPAWN: skin terpasang");
+''', 'spawn log skin')
+s = patch(s, r'(\tm_iDisplayZoneTick = GetTickCount\(\) \+ 1000;\n)', r'''	FLog("SPAWN: selesai, RPC Spawn terkirim");
+	m_iDisplayZoneTick = GetTickCount() + 1000;
+''', 'spawn log selesai')
+wr(p, s)
+print('OK  v4.13: sampler pemanggil-libc, watchdog FREEZE, log langkah Spawn')
