@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.14'
+VERSI = 'v4.16'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -2890,3 +2890,240 @@ r'''        const auto iter = Plugin::streamTable.find(voicePacketRef->stream);
         if(iter == Plugin::streamTable.end()) continue;''', 'voice stream counter')
 wr(p, s)
 print('OK  v4.14: SetSpawnInfo DL, audio fallback, /dl, diagnosa voice UDP')
+
+# ============================================================ BAGIAN 40 (v4.15)
+# (a) VOICE (kemungkinan akar masalah): socket UDP voice BLOCKING tanpa timeout. Keepalive hanya dikirim saat recv() kembali,
+#     jadi saat sepi tidak ada keepalive -> server melepas pendengar -> suara PC tidak pernah dikirim ke HP (masuk=48, diantrikan=0).
+#     Sekarang recv timeout 100 ms, keepalive tiap 2 dtk dijamin.
+# (b) AUDIO STREAM dari server: BASS build ini tanpa HTTPS (kode 10 = BASS_ERROR_SSL). HTTPS diunduh lewat Java (HttpURLConnection)
+#     ke cache lalu diputar dari file; fallback http:// tetap ada.
+# (c) KAMERA melihat belakang saat tombol mic ditekan: sentuhan yang dimulai di tombol mic tidak lagi diteruskan ke game;
+#     CPad::GetLookBehindForPed hook tidak lagi jatuh tanpa return.
+p = S + '/voice_new/Network.cpp'
+s = rd(p)
+s = patch(s, r'    while\(true\)\n    \{\n        if\(curTime - keepAliveLastTime >= kKeepAliveInterval\)',
+r'''    {
+        struct timeval acroTv; acroTv.tv_sec = 0; acroTv.tv_usec = 100000;
+        setsockopt(Network::socketHandle, SOL_SOCKET, SO_RCVTIMEO, (const void*)&acroTv, sizeof acroTv);
+    }
+    while(true)
+    {
+        if(curTime - keepAliveLastTime >= kKeepAliveInterval)''', 'voice recv timeout') if False else s
+s = patch(s, r'        const auto curTime = Timer::Get\(\);\n',
+r'''        const auto curTime = Timer::Get();
+        {
+            static bool s_acroTo = false;
+            if (!s_acroTo && Network::socketHandle != INVALID_SOCKET)
+            {
+                struct timeval acroTv; acroTv.tv_sec = 0; acroTv.tv_usec = 100000;
+                setsockopt(Network::socketHandle, SOL_SOCKET, SO_RCVTIMEO, (const void*)&acroTv, sizeof acroTv);
+                s_acroTo = true;
+                FLog("[sv] recv timeout 100 ms dipasang (keepalive 2 dtk dijamin)");
+            }
+        }
+''', 'voice recv timeout')
+s = patch(s, r'        if\(received == SOCKET_ERROR\)\n        \{\n            FLog\("\[sv:err\] recv UDP error errno=%d, thread voice berhenti", errno\);\n            break;\n        \}\n        s_acroRx\+\+;',
+r'''        if(received == SOCKET_ERROR)
+        {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNREFUSED) continue;
+            FLog("[sv:err] recv UDP error errno=%d, thread voice berhenti", errno);
+            break;
+        }
+        s_acroRx++;''', 'voice recv EAGAIN')
+wr(p, s)
+
+p = M + '/java/com/samp/mobile/game/SAMP.java'
+s = rd(p)
+s = patch(s, r'    public void exitGame\(\)\{',
+r'''    // dipanggil dari native (audiostream.cpp): unduh URL HTTPS ke cache karena BASS tanpa SSL. Return path file atau null.
+    public String acroFetch(String urlStr) {
+        java.net.HttpURLConnection c = null;
+        try {
+            java.net.URL u = new java.net.URL(urlStr);
+            for (int i = 0; i < 6; i++) {
+                c = (java.net.HttpURLConnection) u.openConnection();
+                c.setConnectTimeout(8000);
+                c.setReadTimeout(10000);
+                c.setInstanceFollowRedirects(false);
+                c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36");
+                int code = c.getResponseCode();
+                if (code >= 300 && code < 400) {
+                    String loc = c.getHeaderField("Location");
+                    c.disconnect();
+                    if (loc == null) return null;
+                    u = new java.net.URL(u, loc);
+                    continue;
+                }
+                break;
+            }
+            if (c == null || c.getResponseCode() != 200) return null;
+            long len = c.getContentLength();
+            if (len > 40L * 1024 * 1024) return null;
+            java.io.File f = new java.io.File(getCacheDir(), "acro_stream.mp3");
+            long t0 = System.currentTimeMillis();
+            long total = 0;
+            boolean ok = true;
+            try (java.io.InputStream in = c.getInputStream(); java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    total += n;
+                    if (total > 40L * 1024 * 1024 || System.currentTimeMillis() - t0 > 30000) { ok = false; break; }
+                }
+            }
+            if (!ok || total < 1024) { f.delete(); return null; }
+            return f.getAbsolutePath();
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    public void exitGame(){''', 'SAMP.java acroFetch')
+wr(p, s)
+
+p = S + '/audiostream.cpp'
+s = rd(p)
+s = patch(s, r'(extern CGame\* pGame;\n)',
+r'''extern CGame* pGame;
+#include "java/jniutil.h"
+extern CJavaWrapper* pJavaWrapper;
+
+// unduh URL HTTPS lewat Java (BASS build ini tidak punya SSL)
+static bool acroJavaFetch(const char* url, char* outPath, size_t n)
+{
+	if (!javaVM || !pJavaWrapper || !pJavaWrapper->activity) return false;
+	JNIEnv* env = nullptr; bool attached = false;
+	if (javaVM->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK)
+	{
+		if (javaVM->AttachCurrentThread(&env, nullptr) != JNI_OK) return false;
+		attached = true;
+	}
+	bool ok = false;
+	jclass cls = env->GetObjectClass(pJavaWrapper->activity);
+	jmethodID mid = cls ? env->GetMethodID(cls, "acroFetch", "(Ljava/lang/String;)Ljava/lang/String;") : nullptr;
+	if (mid)
+	{
+		jstring js = env->NewStringUTF(url);
+		jstring r = (jstring)env->CallObjectMethod(pJavaWrapper->activity, mid, js);
+		if (env->ExceptionCheck()) { env->ExceptionClear(); r = nullptr; }
+		if (r)
+		{
+			const char* c = env->GetStringUTFChars(r, 0);
+			snprintf(outPath, n, "%s", c);
+			env->ReleaseStringUTFChars(r, c);
+			env->DeleteLocalRef(r);
+			ok = true;
+		}
+		env->DeleteLocalRef(js);
+	}
+	else if (env->ExceptionCheck()) env->ExceptionClear();
+	if (cls) env->DeleteLocalRef(cls);
+	if (attached) javaVM->DetachCurrentThread();
+	return ok;
+}
+''', 'audio java fetch fungsi')
+s = patch(s, r'\tif \(!bassStream && strncmp\(g_szAudioStreamUrl, "https://", 8\) == 0\)\n\t\{\n\t\tchar acroHttp',
+r'''	if (!bassStream && strncmp(g_szAudioStreamUrl, "https://", 8) == 0)
+	{
+		char acroFile[400]; acroFile[0] = 0;
+		FLog("Audio: BASS tanpa HTTPS, unduh lewat Java: %s", g_szAudioStreamUrl);
+		if (acroJavaFetch(g_szAudioStreamUrl, acroFile, sizeof acroFile) && acroFile[0])
+		{
+			FLog("Audio: terunduh ke %s, putar dari file", acroFile);
+			bassStream = BASS_StreamCreateFile(0, acroFile, 0, 0, 0x40000);
+			if (!bassStream) FLog("Audio: StreamCreateFile gagal, kode=%d", (int)BASS_ErrorGetCode());
+		}
+		else FLog("Audio: unduh Java gagal (stream langsung/terlalu besar/tidak terjangkau)");
+	}
+	if (!bassStream && strncmp(g_szAudioStreamUrl, "https://", 8) == 0)
+	{
+		char acroHttp''', 'audio urutan java lalu http')
+wr(p, s)
+
+p = S + '/game/pad.cpp'
+s = rd(p)
+s = patch(s, r'\tif \(vbutton->countdown > 50\) return 0;\n\n\t//return 0;\n\}',
+r'''	if (vbutton && vbutton->countdown > 50) return 0;
+
+	return result;
+}''', 'GetLookBehindForPed return')
+wr(p, s)
+
+p = S + '/game/hooks.cpp'
+s = rd(p)
+s = patch(s, r'(\t\t// fix: selama BELUM spawn dan masih ada textdraw server)',
+r'''		// fix: sentuhan yang dimulai di tombol mic tidak diteruskan ke game (kamera tidak ikut melihat belakang)
+		{
+			static bool s_acroMicTouch[16];
+			VoiceButton* acroVb = pUI->voicebutton();
+			if (acroVb && num >= 0 && num < 16 && pSettings && pSettings->Get().bVoiceChatEnable)
+			{
+				if (type == 2)
+				{
+					const ImVec2 a = acroVb->absolutePosition(), sz = acroVb->size();
+					const float pad = 12.0f;
+					if (posX >= a.x - pad && posX <= a.x + sz.x + pad && posY >= a.y - pad && posY <= a.y + sz.y + pad)
+						s_acroMicTouch[num] = true;
+				}
+				if (s_acroMicTouch[num])
+				{
+					if (type == 1) s_acroMicTouch[num] = false;
+					return AND_TouchEvent(1, num, 0, 0);
+				}
+			}
+		}
+
+		// fix: selama BELUM spawn dan masih ada textdraw server''', 'sentuhan mic tidak ke game')
+wr(p, s)
+print('OK  v4.15: voice recv timeout, audio HTTPS via Java, tombol mic tidak memutar kamera')
+
+# ============================================================ BAGIAN 41 (v4.16)
+# VOICE KELUAR (HP bicara -> PC tidak dengar): Network::SendVoicePacket mengirim alamat OBJEK container (&outputVoicePacket =
+# header vector), bukan isi paket -> server menerima sampah. Dipakai GetData() (byte paket sebenarnya).
+# + semua LogVoice juga masuk samp_log (batas 400 baris) dan hitung paket suara terkirim.
+p = S + '/voice_new/Network.cpp'
+s = rd(p)
+s = patch(s, r'    const auto voicePacketAddr = reinterpret_cast<const char\*>\(&Network::outputVoicePacket\);',
+r'''    const auto voicePacketAddr = reinterpret_cast<const char*>(Network::outputVoicePacket.GetData());''', 'voice kirim isi paket')
+s = patch(s, r'    const auto sended = send\(Network::socketHandle, voicePacketAddr, voicePacketSize, NULL\);\n',
+r'''    const auto sended = send(Network::socketHandle, voicePacketAddr, voicePacketSize, NULL);
+    {
+        static int s_acroTx = 0, s_acroTxBad = 0;
+        if (sended == voicePacketSize) s_acroTx++; else s_acroTxBad++;
+        if (((s_acroTx + s_acroTxBad) % 50) == 1)
+            FLog("[sv] MIC: paket suara terkirim=%d gagal=%d (ukuran %d, hasil %d, errno %d)", s_acroTx, s_acroTxBad, voicePacketSize, (int)sended, sended < 0 ? errno : 0);
+    }
+''', 'voice hitung kirim')
+wr(p, s)
+
+p = S + '/main.cpp'
+s = rd(p)
+s = patch(s, r'(\tmemset\(buffer, 0, sizeof\(buffer\)\);\n\n\tva_list arg;\n\tva_start\(arg, fmt\);\n\tvsnprintf\(buffer, sizeof\(buffer\), fmt, arg\);\n\tva_end\(arg\);\n\n\t__android_log_write\(ANDROID_LOG_INFO, "AXL", buffer\);\n)',
+r'''	memset(buffer, 0, sizeof(buffer));
+
+	va_list arg;
+	va_start(arg, fmt);
+	vsnprintf(buffer, sizeof(buffer), fmt, arg);
+	va_end(arg);
+
+	__android_log_write(ANDROID_LOG_INFO, "AXL", buffer);
+	{
+		static int s_acroLv = 0;
+		if (s_acroLv < 400) { s_acroLv++; FLog("%s", buffer); }
+	}
+''', 'LogVoice ke samp_log')
+wr(p, s)
+
+p = S + '/voice_new/Plugin.cpp'
+s = rd(p)
+s = patch(s, r'(                if \(vbutton->recording\(\) && Plugin::recordStatus == 0\)\n                \{\n)',
+r'''                if (vbutton->recording() && Plugin::recordStatus == 0)
+                {
+                    static int s_acroMic = 0;
+                    if (s_acroMic++ < 30) FLog("[sv] MIC: tombol ditekan; microEnable=%d recordBusy=%d record-siap=%d", (int)PluginConfig::GetMicroEnable(), (int)Plugin::recordBusy, (int)Record::IsInited());
+''', 'mic log tekan') if False else s
+wr(p, s)
+print('OK  v4.16: voice kirim isi paket (bukan alamat container), log MIC')
