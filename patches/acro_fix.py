@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.13'
+VERSI = 'v4.14'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -2740,3 +2740,153 @@ s = patch(s, r'(\tm_iDisplayZoneTick = GetTickCount\(\) \+ 1000;\n)', r'''	FLog(
 ''', 'spawn log selesai')
 wr(p, s)
 print('OK  v4.13: sampler pemanggil-libc, watchdog FREEZE, log langkah Spawn')
+
+# ============================================================ BAGIAN 39 (v4.14)
+# (a) FREEZE/FORCE CLOSE saat Spawn di server 0.3.DL: log v4.13 -> posisi spawn kebaca geser (x=sampah, y/z = x/y asli),
+#     lalu thread render macet di CWorldScan::ScanWorld / CWaterLevel::BlockHit (koordinat ngaco) -> SIGSEGV.
+#     Protokol DL menambah 4 byte di SetSpawnInfo setelah skin. Baca sesuai panjang paket + validasi posisi.
+# (b) audio stream: BASS_StreamCreateURL gagal kode 10 (FILEOPEN) -> coba ulang tanpa flag STATUS/BLOCK, lalu http://, + UA browser.
+# (c) /dl: tampilkan info kendaraan seperti client PC (id, model, subtype, health, jarak, posisi).
+# (d) voice: sudah Connected (pluginInit masuk) tapi tidak ada suara/ikon -> hitung paket UDP masuk / stream tak dikenal.
+p = S + '/net/scriptrpc.cpp'
+s = rd(p)
+s = patch(s, r'\tPLAYER_SPAWN_INFO spawnInfo;\n\tRakNet::BitStream bsData\(Data, \(iBitLength / 8\) \+ 1, false\);\n\tbsData\.Read\(\(char\*\)&spawnInfo, sizeof\(PLAYER_SPAWN_INFO\)\);\n',
+r'''	PLAYER_SPAWN_INFO spawnInfo;
+	memset(&spawnInfo, 0, sizeof spawnInfo);
+	RakNet::BitStream bsData(Data, (iBitLength / 8) + 1, false);
+	{
+		const int acroBytes = (iBitLength + 7) / 8;
+		if (acroBytes >= (int)sizeof(PLAYER_SPAWN_INFO) + 4)
+		{
+			// protokol 0.3.DL: ada 4 byte tambahan setelah skin
+			bsData.Read((char*)&spawnInfo, 5);
+			uint32_t acroExtra = 0; bsData.Read(acroExtra);
+			bsData.Read(((char*)&spawnInfo) + 5, sizeof(PLAYER_SPAWN_INFO) - 5);
+		}
+		else bsData.Read((char*)&spawnInfo, sizeof(PLAYER_SPAWN_INFO));
+		FLog("SETSPAWNINFO: panjang=%d byte (0.3.7=%d), skin=%d pos=%.1f,%.1f,%.1f", acroBytes, (int)sizeof(PLAYER_SPAWN_INFO), (int)spawnInfo.iSkin, spawnInfo.vecPos.x, spawnInfo.vecPos.y, spawnInfo.vecPos.z);
+		if (!(fabsf(spawnInfo.vecPos.x) < 20000.0f && fabsf(spawnInfo.vecPos.y) < 20000.0f && fabsf(spawnInfo.vecPos.z) < 5000.0f))
+		{
+			FLog("SETSPAWNINFO: posisi tidak masuk akal, diganti 0,0,10 supaya tidak macet");
+			spawnInfo.vecPos.x = 0.0f; spawnInfo.vecPos.y = 0.0f; spawnInfo.vecPos.z = 10.0f;
+		}
+	}
+''', 'SetSpawnInfo DL 4 byte')
+wr(p, s)
+
+p = S + '/audiostream.cpp'
+s = rd(p)
+s = patch(s, r'\tbassStream = BASS_StreamCreateURL\(g_szAudioStreamUrl, 0, 0x940000, 0,0\);\n',
+r'''	bassStream = BASS_StreamCreateURL(g_szAudioStreamUrl, 0, 0x940000, 0,0);
+	if (!bassStream)
+	{
+		FLog("Audio: percobaan 1 gagal kode=%d, coba tanpa flag STATUS/BLOCK", (int)BASS_ErrorGetCode());
+		bassStream = BASS_StreamCreateURL(g_szAudioStreamUrl, 0, 0x40000, 0, 0);
+	}
+	if (!bassStream && strncmp(g_szAudioStreamUrl, "https://", 8) == 0)
+	{
+		char acroHttp[300]; snprintf(acroHttp, sizeof acroHttp, "http://%s", g_szAudioStreamUrl + 8);
+		FLog("Audio: percobaan 2 gagal kode=%d, coba http:// %s", (int)BASS_ErrorGetCode(), acroHttp);
+		bassStream = BASS_StreamCreateURL(acroHttp, 0, 0x40000, 0, 0);
+	}
+''', 'audio fallback')
+s = patch(s, r'BASS_SetConfigPtr\(16, "SA-MP/0\.3"\);', 'BASS_SetConfigPtr(16, "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36");', 'audio UA')
+wr(p, s)
+
+p = S + '/net/textlabelpool.cpp'
+s = rd(p)
+s += r'''
+
+// ---- /dl : info kendaraan seperti client PC ----
+bool g_bAcroVehInfo = false;
+void AcroDrawVehicleInfo(ImGuiRenderer* renderer)
+{
+	if (!g_bAcroVehInfo || !pNetGame || !renderer) return;
+	CVehiclePool* pool = pNetGame->GetVehiclePool();
+	if (!pool) return;
+	for (int i = 0; i < MAX_VEHICLES; i++)
+	{
+		CVehicle* v = pool->GetAt((VEHICLEID)i);
+		if (!v || !v->m_pVehicle || !v->m_pVehicle->IsAdded()) continue;
+		float dist = v->m_pVehicle->GetDistanceFromLocalPlayerPed();
+		if (dist > 80.0f) continue;
+		CVector pos = v->m_pVehicle->GetMatrix().m_pos;
+		CVector out;
+		((void (*)(CVector*, CVector*, float*, float*, bool, bool))(g_libGTASA + (VER_x32 ? 0x005C57E8 + 1 : 0x6E9DF8)))(&pos, &out, 0, 0, 0, 0);
+		if (out.z < 1.0f) continue;
+		char l1[160], l2[64], l3[120];
+		snprintf(l1, sizeof l1, "[id: %d, type: %d subtype: %d Health: %.1f preloaded: %d]", i, (int)v->m_pVehicle->m_nModelIndex, v->GetVehicleSubtype(), v->GetHealth(), v->m_bPreloaded ? 1 : 0);
+		snprintf(l2, sizeof l2, "Distance: %.2fm", dist);
+		snprintf(l3, sizeof l3, "cPos: %.3f,%.3f,%.3f", pos.x, pos.y, pos.z);
+		float fs = UISettings::fontSize() / 2.2f;
+		ImColor col = ImColor(0x7F, 0xC8, 0xFF, 0xFF);
+		ImVec2 p0(out.x - renderer->calculateTextSize(l1, fs).x / 2, out.y);
+		renderer->drawText(p0, col, std::string(l1), true, fs);
+		ImVec2 p1(out.x - renderer->calculateTextSize(l2, fs).x / 2, out.y + fs * 1.15f);
+		renderer->drawText(p1, col, std::string(l2), true, fs);
+		ImVec2 p2(out.x - renderer->calculateTextSize(l3, fs).x / 2, out.y + fs * 2.3f);
+		renderer->drawText(p2, col, std::string(l3), true, fs);
+	}
+}
+'''
+wr(p, s)
+
+p = S + '/gui/gui.cpp'
+s = rd(p)
+s = patch(s, r'(\tif \(pNetGame && pNetGame->GetTextLabelPool\(\)\) pNetGame->GetTextLabelPool\(\)->Render\(renderer\(\)\);\n)',
+r'''	if (pNetGame && pNetGame->GetTextLabelPool()) pNetGame->GetTextLabelPool()->Render(renderer());
+	{ extern void AcroDrawVehicleInfo(ImGuiRenderer*); AcroDrawVehicleInfo(renderer()); }
+''', 'gui panggil /dl')
+wr(p, s)
+
+p = S + '/gui/samp_widgets/chat.cpp'
+s = rd(p)
+s = patch(s, r'(\t\t\tpNetGame->SendChatCommand\(input\.c_str\(\)\);\n)',
+r'''			if (low == "/dl")
+			{
+				extern bool g_bAcroVehInfo;
+				g_bAcroVehInfo = !g_bAcroVehInfo;
+				addDebugMessage("{FFFFFF}Info kendaraan (/dl): %s", g_bAcroVehInfo ? "AKTIF" : "MATI");
+				return;
+			}
+			pNetGame->SendChatCommand(input.c_str());
+''', 'cmd /dl')
+wr(p, s)
+
+p = S + '/voice_new/Network.cpp'
+s = rd(p)
+s = patch(s, r'        if\(received == SOCKET_ERROR\)\n            break;\n\n        if\(received < static_cast<decltype\(received\)>\(sizeof\(VoicePacket\)\)\)\n            continue;\n\n        if\(!Network::inputVoicePacket->CheckHeader\(\)\) continue;\n        if\(received != Network::inputVoicePacket->GetFullSize\(\)\) continue;',
+r'''        static int s_acroRx = 0, s_acroShort = 0, s_acroBadHdr = 0, s_acroBadSize = 0, s_acroQ = 0;
+        static Timer::time_t s_acroLast = 0;
+        if(received == SOCKET_ERROR)
+        {
+            FLog("[sv:err] recv UDP error errno=%d, thread voice berhenti", errno);
+            break;
+        }
+        s_acroRx++;
+        if(Timer::Get() - s_acroLast >= 5000)
+        {
+            s_acroLast = Timer::Get();
+            FLog("[sv] UDP voice: masuk=%d pendek=%d header-salah=%d ukuran-salah=%d diantrikan=%d", s_acroRx, s_acroShort, s_acroBadHdr, s_acroBadSize, s_acroQ);
+        }
+
+        if(received < static_cast<decltype(received)>(sizeof(VoicePacket)))
+        { s_acroShort++; continue; }
+
+        if(!Network::inputVoicePacket->CheckHeader()) { s_acroBadHdr++; continue; }
+        if(received != Network::inputVoicePacket->GetFullSize()) { s_acroBadSize++; continue; }
+        if(Network::inputVoicePacket->packet != SV::VoicePacketType::keepAlive) s_acroQ++;''', 'voice UDP counters')
+wr(p, s)
+
+p = S + '/voice_new/Plugin.cpp'
+s = rd(p)
+s = patch(s, r'        const auto iter = Plugin::streamTable\.find\(voicePacketRef->stream\);\n        if\(iter == Plugin::streamTable\.end\(\)\) continue;',
+r'''        const auto iter = Plugin::streamTable.find(voicePacketRef->stream);
+        {
+            static int s_acroOk = 0, s_acroNo = 0; static int s_acroN = 0;
+            if (iter == Plugin::streamTable.end()) s_acroNo++; else s_acroOk++;
+            if ((s_acroN++ % 200) == 0) FLog("[sv] paket suara dari queue: ke-stream-dikenal=%d stream-tak-dikenal=%d jumlah-stream=%d", s_acroOk, s_acroNo, (int)Plugin::streamTable.size());
+        }
+        if(iter == Plugin::streamTable.end()) continue;''', 'voice stream counter')
+wr(p, s)
+print('OK  v4.14: SetSpawnInfo DL, audio fallback, /dl, diagnosa voice UDP')
