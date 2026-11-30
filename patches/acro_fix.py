@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.16'
+VERSI = 'v4.18'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -3127,3 +3127,218 @@ r'''                if (vbutton->recording() && Plugin::recordStatus == 0)
 ''', 'mic log tekan') if False else s
 wr(p, s)
 print('OK  v4.16: voice kirim isi paket (bukan alamat container), log MIC')
+
+# ============================================================ BAGIAN 42 (v4.17)
+# (a) MIC: log v4.16 -> "[sv:err:record:init] failed to create record stream (code:49)" = BASS_ERROR_DENIED: izin RECORD_AUDIO
+#     belum diberikan saat plugin init -> rekaman tidak pernah hidup (terkirim=0). Sekarang minta izin dari game (dialog Android)
+#     dan init rekaman diulang saat tombol mic ditekan.
+# (b) AUDIO: CAudioStream::Play -> Stop(true) menunggu thread lama sampai timeout jaringan BASS (10 dtk x beberapa percobaan)
+#     => game freeze lama saat server mengirim PlayAudioStream berturut-turut. Tunggu maksimal 300 ms, sisanya dijadwalkan
+#     (Process) dan percobaan fallback dihentikan kalau sudah diminta stop.
+p = M + '/java/com/samp/mobile/game/SAMP.java'
+s = rd(p)
+s = patch(s, r'    public void exitGame\(\)\{',
+r'''    // minta izin mikrofon dari native saat BASS_RecordStart ditolak (kode 49 = DENIED)
+    public void acroAskMic() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 23 && checkSelfPermission("android.permission.RECORD_AUDIO") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                runOnUiThread(new Runnable() {
+                    public void run() {
+                        try { requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 7421); } catch (Throwable t) { }
+                    }
+                });
+            }
+        } catch (Throwable t) { }
+    }
+
+    public void exitGame(){''', 'SAMP.java acroAskMic')
+wr(p, s)
+
+p = S + '/audiostream.cpp'
+s = rd(p)
+s = patch(s, r'HSTREAM bassStream = 0;\n',
+r'''void AcroAskMicPermission()
+{
+	if (!javaVM || !pJavaWrapper || !pJavaWrapper->activity) return;
+	JNIEnv* env = nullptr; bool attached = false;
+	if (javaVM->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK)
+	{
+		if (javaVM->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+		attached = true;
+	}
+	jclass cls = env->GetObjectClass(pJavaWrapper->activity);
+	jmethodID mid = cls ? env->GetMethodID(cls, "acroAskMic", "()V") : nullptr;
+	if (mid) { env->CallVoidMethod(pJavaWrapper->activity, mid); }
+	if (env->ExceptionCheck()) env->ExceptionClear();
+	if (cls) env->DeleteLocalRef(cls);
+	if (attached) javaVM->DetachCurrentThread();
+}
+
+static char g_acroPendUrl[257];
+static float g_acroPendX, g_acroPendY, g_acroPendZ, g_acroPendR;
+static bool g_acroPendPos, g_acroPend;
+HSTREAM bassStream = 0;
+''', 'audio pending decl + AskMic')
+s = patch(s, r'\tif \(!bassStream\)\n\t\{\n\t\tFLog\("Audio: percobaan 1 gagal', '\tif (!bassStream && !g_bAudioStreamStop)\n\t{\n\t\tFLog("Audio: percobaan 1 gagal', 'audio stop cek 1')
+s = patch(s, r'if \(!bassStream && strncmp\(g_szAudioStreamUrl, "https://", 8\) == 0\)', 'if (!bassStream && !g_bAudioStreamStop && strncmp(g_szAudioStreamUrl, "https://", 8) == 0)', 'audio stop cek 2', count=2)
+s = patch(s, r'void CAudioStream::Process\(\)\n\{\n',
+r'''void CAudioStream::Process()
+{
+	if (g_acroPend && !g_bAudioStreamThreadWorked)
+	{
+		g_acroPend = false;
+		Play(g_acroPendUrl, g_acroPendX, g_acroPendY, g_acroPendZ, g_acroPendR, g_acroPendPos);
+	}
+''', 'audio process pending')
+s = patch(s, r'\tif \(!m_bInited\) return false;\n\tStop\(true\);\n',
+r'''	if (!m_bInited) return false;
+	g_bAudioStreamStop = true;
+	for (int w = 0; w < 1500 && g_bAudioStreamThreadWorked; w++) usleep(200); // maks 300 ms, jangan bekukan game
+	if (g_bAudioStreamThreadWorked)
+	{
+		strncpy(g_acroPendUrl, szUrl, 256); g_acroPendUrl[256] = 0;
+		g_acroPendX = fX; g_acroPendY = fY; g_acroPendZ = fZ; g_acroPendR = fRadius; g_acroPendPos = bUsePos;
+		g_acroPend = true;
+		FLog("Audio: thread lama masih menunggu jaringan, permintaan baru dijadwalkan (game tidak dibekukan)");
+		return true;
+	}
+''', 'audio Play tidak membekukan')
+s = patch(s, r'\t\twhile \(g_bAudioStreamThreadWorked\)\n\t\t\tusleep\(200\);', '\t\tfor (int w = 0; w < 1500 && g_bAudioStreamThreadWorked; w++) usleep(200);', 'audio Stop bounded')
+wr(p, s)
+
+p = S + '/voice_new/Plugin.cpp'
+s = rd(p)
+s = '#include <cstdint>\nuint32_t g_acroSvBitrate = 24000; bool g_acroRecFail = false;\nextern void AcroAskMicPermission();\n' + s
+s = patch(s, r'    if\(!Record::Init\(initPacket\.bitrate\)\)\n    \{\n        LogVoice\("\[sv:inf:plugin:packet:init\] : failed init record"\);\n    \}',
+r'''    g_acroSvBitrate = initPacket.bitrate;
+    if(!Record::Init(initPacket.bitrate))
+    {
+        LogVoice("[sv:inf:plugin:packet:init] : failed init record");
+        g_acroRecFail = true;
+        FLog("[sv] MIC: rekaman gagal init (kode 49 = izin mikrofon ditolak) -> minta izin");
+        AcroAskMicPermission();
+    }''', 'plugin init gagal minta izin')
+s = patch(s, r'(                if \(vbutton->recording\(\) && Plugin::recordStatus == 0\)\n                \{\n)',
+r'''                if (vbutton->recording() && Plugin::recordStatus == 0)
+                {
+                    if (g_acroRecFail)
+                    {
+                        static unsigned s_acroLastTry = 0;
+                        const unsigned acroNow = (unsigned)Timer::Get();
+                        if (acroNow - s_acroLastTry > 1500)
+                        {
+                            s_acroLastTry = acroNow;
+                            AcroAskMicPermission();
+                            if (Record::Init(g_acroSvBitrate)) { g_acroRecFail = false; FLog("[sv] MIC: init ulang rekaman BERHASIL"); }
+                            else FLog("[sv] MIC: init ulang rekaman masih gagal, kode=%d", (int)BASS_ErrorGetCode());
+                        }
+                    }
+''', 'mic retry init saat tekan')
+wr(p, s)
+print('OK  v4.17: izin mikrofon + init ulang, audio tidak membekukan game')
+
+
+# ============================================================
+# BAGIAN 43 (v4.18): izin mikrofon/penyimpanan saat awal + penjaga model object (crash taman Central)
+# ============================================================
+p = S + '/game/Models/ModelInfo.h'
+s = rd(p)
+s = patch(s, r'static CBaseModelInfo\* GetModelInfo\(int index\) \{ return ms_modelInfoPtrs\[index\]; \}',
+          'static CBaseModelInfo* GetModelInfo(int index) { return ((unsigned)index < (unsigned)NUM_MODEL_INFOS) ? ms_modelInfoPtrs[index] : nullptr; }',
+          'GetModelInfo batas indeks')
+wr(p, s)
+
+p = S + '/game/object.cpp'
+s = rd(p)
+s = patch(s, r'    if\(!CModelInfo::GetModelInfo\(iModel\)\)\n        iModel = 18631; // \?\?\?\?\?\?\?\?',
+r'''    if(!CModelInfo::GetModelInfo(iModel))
+    {
+        static int s_acroBadObj = 0;
+        if (s_acroBadObj < 40) { s_acroBadObj++; FLog("OBJEK: model %d tidak ada/di luar batas -> diganti 18631", iModel); }
+        iModel = 18631;
+    }''', 'object model tidak valid log')
+wr(p, s)
+
+p = M + '/java/com/samp/mobile/launcher/SplashActivity.java'
+s = rd(p)
+s = patch(s, r'                    if \(isPermissionsGranted\(\)\) \{\n\s*mIsBind = bindService\(new Intent\(SplashActivity\.this, UpdateService\.class\), mConnection, Context\.BIND_AUTO_CREATE\);\n\s*\} else \{\n\s*ActivityCompat\.requestPermissions\(SplashActivity\.this,\n\s*permissions,\n\s*1\);\n\s*\}',
+r'''                    runOnUiThread(new Runnable() { public void run() { acroStartFlow(); } });''', 'splash alur izin')
+new_methods = r'''
+    private boolean acroFlowStarted = false;
+
+    private java.util.List<String> acroMissing() {
+        java.util.ArrayList<String> l = new java.util.ArrayList<String>();
+        if (ContextCompat.checkSelfPermission(this, "android.permission.RECORD_AUDIO") != PackageManager.PERMISSION_GRANTED)
+            l.add("android.permission.RECORD_AUDIO");
+        if (android.os.Build.VERSION.SDK_INT <= 29) {
+            String[] st = {"android.permission.READ_EXTERNAL_STORAGE", "android.permission.WRITE_EXTERNAL_STORAGE"};
+            for (String x : st)
+                if (ContextCompat.checkSelfPermission(this, x) != PackageManager.PERMISSION_GRANTED) l.add(x);
+        }
+        return l;
+    }
+
+    private void acroBind() {
+        if (!mIsBind)
+            mIsBind = bindService(new Intent(this, UpdateService.class), mConnection, Context.BIND_AUTO_CREATE);
+    }
+
+    private void acroStartFlow() {
+        if (acroFlowStarted) return;
+        acroFlowStarted = true;
+        final java.util.List<String> miss = acroMissing();
+        if (miss.isEmpty()) { acroBind(); return; }
+        String msg = "Game ini memerlukan izin Mikrofon agar kamu bisa bicara di voice chat";
+        if (android.os.Build.VERSION.SDK_INT <= 29) msg += " dan izin Penyimpanan untuk file game";
+        msg += ".\n\nIzin cukup diberikan satu kali, setelah itu tidak akan ditanya lagi.";
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Izin diperlukan")
+                .setMessage(msg)
+                .setCancelable(false)
+                .setPositiveButton("Lanjut", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        ActivityCompat.requestPermissions(SplashActivity.this, miss.toArray(new String[0]), 1);
+                    }
+                })
+                .setNegativeButton("Nanti", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { acroBind(); }
+                })
+                .show();
+    }
+
+    private void acroSettingsDialog() {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Izin mikrofon ditolak")
+                .setMessage("Tanpa izin Mikrofon, suaramu tidak akan terdengar di voice chat.\n\nBuka Pengaturan > Izin > Mikrofon lalu pilih Izinkan.")
+                .setCancelable(false)
+                .setPositiveButton("Buka Pengaturan", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        try {
+                            Intent it = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                            it.setData(android.net.Uri.fromParts("package", getPackageName(), null));
+                            startActivity(it);
+                        } catch (Exception e) { }
+                        acroBind();
+                    }
+                })
+                .setNegativeButton("Lanjut tanpa suara", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { acroBind(); }
+                })
+                .show();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] perms, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, perms, grantResults);
+        if (requestCode != 1) return;
+        boolean micOk = ContextCompat.checkSelfPermission(this, "android.permission.RECORD_AUDIO") == PackageManager.PERMISSION_GRANTED;
+        if (!micOk && !ActivityCompat.shouldShowRequestPermissionRationale(this, "android.permission.RECORD_AUDIO"))
+            acroSettingsDialog();
+        else
+            acroBind();
+    }
+'''
+s = patch(s, r'    @Override\n    public void onRequestPermissionsResult\(.*?\n    \}\n\n(?=    @Override\n    public void onDestroy)',
+          new_methods.lstrip('\n') + '\n', 'splash hasil izin')
+wr(p, s)
+print('OK  v4.18: alur izin awal + penjaga model object')
