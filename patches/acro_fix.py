@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.18'
+VERSI = 'v4.20'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -3342,3 +3342,128 @@ s = patch(s, r'    @Override\n    public void onRequestPermissionsResult\(.*?\n 
           new_methods.lstrip('\n') + '\n', 'splash hasil izin')
 wr(p, s)
 print('OK  v4.18: alur izin awal + penjaga model object')
+
+
+# ============================================================
+# BAGIAN 44 (v4.19): log diagnosis tombol mic (pintu mana yang menahan) + log frame patah (>250 ms)
+# ============================================================
+p = S + '/voice_new/Plugin.cpp'
+s = rd(p)
+s = patch(s, r'    int defaultKey = 0x42;\n',
+r'''    int defaultKey = 0x42;
+    {
+        static int s_acroLastRec = -9;
+        VoiceButton* acroV = pUI ? pUI->voicebutton() : nullptr;
+        const int acroCur = acroV ? (acroV->recording() ? 1 : 0) : -2;
+        if (acroCur != s_acroLastRec)
+        {
+            s_acroLastRec = acroCur;
+            FLog("[sv] MIC: tombol rec=%d ikonTampil=%d mute=%d micEnable=%d recordStatus=%d recordBusy=%d initGagal=%d",
+                 acroCur, (int)MicroIcon::IsShowed(), (int)Plugin::muteStatus, (int)PluginConfig::GetMicroEnable(),
+                 (int)Plugin::recordStatus, (int)Plugin::recordBusy, (int)g_acroRecFail);
+        }
+    }
+''', 'plugin log tombol mic')
+s = patch(s, r'(                        if \(!Plugin::recordBusy\)\n                        \{\n                            Plugin::recordStatus = true;\n                            Record::StartRecording\(\);\n)',
+r'''                        if (!Plugin::recordBusy)
+                        {
+                            Plugin::recordStatus = true;
+                            Record::StartRecording();
+                            FLog("[sv] MIC: StartRecording dipanggil");
+''', 'plugin log start rekam')
+wr(p, s)
+
+p = S + '/game/hooks.cpp'
+s = rd(p)
+s = patch(s, r'\t\t\t\t\t\ts_acroMicTouch\[num\] = true;',
+r'''						{ s_acroMicTouch[num] = true; FLog("[sv] MIC: sentuhan di tombol mic num=%d rec=%d", num, (int)acroVb->recording()); }''', 'hooks log sentuh mic')
+s = patch(s, r'sN\+\+;\n        double win',
+r'''sN++;
+        {
+            static auto sLastF = acroT2;
+            const double dtF = std::chrono::duration<double, std::milli>(acroT2 - sLastF).count();
+            sLastF = acroT2;
+            static int sPatah = 0;
+            if (dtF > 250.0 && sPatah < 300) { sPatah++; FLog("PATAH: frame %.0f ms (streaming terpakai %zu MB)", dtF, (size_t)(CStreaming::ms_memoryUsed >> 20)); }
+        }
+        double win''', 'hooks log frame patah')
+wr(p, s)
+print('OK  v4.19: log diagnosis mic + frame patah')
+
+
+# ============================================================
+# BAGIAN 45 (v4.20): dump isi RPC tak-terdaftar (cari perintah audio server) + skala resolusi render opsional (render_scale.txt)
+# ============================================================
+p = S + '/vendor/raknet/RakPeer.cpp'
+s = rd(p)
+s = patch(s, r'\tif \(rpcIndex==UNDEFINED_RPC_INDEX\)\n\t\{\n\t\t// Unregistered function\n',
+r'''	if (rpcIndex==UNDEFINED_RPC_INDEX)
+	{
+		{
+			static int s_acroDump[256];
+			const unsigned int idD = (unsigned int)((uintptr_t)uniqueIdentifier & 0xFF);
+			if (s_acroDump[idD] < 3)
+			{
+				s_acroDump[idD]++;
+				unsigned char acroBuf[160];
+				memset(acroBuf, 0, sizeof(acroBuf));
+				const int acroBits = (int)rpcParms.numberOfBitsOfData;
+				const int acroMax = ((int)sizeof(acroBuf) - 1) * 8;
+				const int acroTake = acroBits < acroMax ? acroBits : acroMax;
+				if (acroTake > 0) incomingBitStream.ReadBits(acroBuf, acroTake, false);
+				char acroTxt[200];
+				int acroN = 0;
+				for (int i = 0; i < (acroTake + 7) / 8 && acroN < 190; i++)
+					acroTxt[acroN++] = (acroBuf[i] >= 32 && acroBuf[i] < 127) ? (char)acroBuf[i] : '.';
+				acroTxt[acroN] = 0;
+				extern void FLog(const char* fmt, ...);
+				FLog("RPC tak-terdaftar id=%u bit=%d isi='%s'", idD, acroBits, acroTxt);
+			}
+		}
+		// Unregistered function
+''', 'rakpeer dump rpc tak terdaftar')
+wr(p, s)
+
+p = M + '/java/com/nvidia/devtech/NvEventQueueActivity.java'
+s = rd(p)
+s = patch(s, r'    private int fixedWidth = 0;\n',
+r'''    private int fixedWidth = 0;
+    private float acroScale = 1.0f;
+''', 'nv field skala')
+s = patch(s, r'(                    holder\.setFixedSize\(fixedWidth, fixedHeight\);\n                \}\n)',
+r'''                    holder.setFixedSize(fixedWidth, fixedHeight);
+                }
+                try
+                {
+                    java.io.File acroF = new java.io.File(getExternalFilesDir(null), "render_scale.txt");
+                    if (acroF.exists())
+                    {
+                        java.io.BufferedReader acroR = new java.io.BufferedReader(new java.io.FileReader(acroF));
+                        String acroL = acroR.readLine();
+                        acroR.close();
+                        float acroSc = Float.parseFloat(acroL.trim());
+                        if (acroSc >= 0.4f && acroSc < 0.999f)
+                        {
+                            int acroW = mSurfaceView.getWidth();
+                            int acroH = mSurfaceView.getHeight();
+                            if (acroW <= 0 || acroH <= 0)
+                            {
+                                android.util.DisplayMetrics acroDm = getResources().getDisplayMetrics();
+                                acroW = acroDm.widthPixels;
+                                acroH = acroDm.heightPixels;
+                            }
+                            acroScale = acroSc;
+                            holder.setFixedSize((int) (acroW * acroSc), (int) (acroH * acroSc));
+                            System.out.println("ACRO render_scale = " + acroSc);
+                        }
+                    }
+                }
+                catch (Exception acroE)
+                {
+                    acroScale = 1.0f;
+                }
+''', 'nv terapkan skala')
+s = patch(s, r'\(int\) event\.getX\(i\);', '(int) (event.getX(i) * acroScale);', 'nv sentuh x', count=3)
+s = patch(s, r'\(int\) event\.getY\(i\);', '(int) (event.getY(i) * acroScale);', 'nv sentuh y', count=3)
+wr(p, s)
+print('OK  v4.20: dump RPC tak-terdaftar + render_scale.txt')
