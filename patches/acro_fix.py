@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.21'
+VERSI = 'v4.22'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -3515,3 +3515,73 @@ s = rd(p)
 s = patch(s, r'   FLog\("%s loaded from %s", szTexture, szSlot\);\n', '', 'textdraw log berisik')
 wr(p, s)
 print('OK  v4.21: cache tekstur texdb')
+
+
+# ============================================================
+# BAGIAN 47 (v4.22): deteksi URL audio di RPC (terdaftar maupun tidak) dan di paket non-RPC dari server
+# ============================================================
+p = S + '/vendor/raknet/RakPeer.cpp'
+s = rd(p)
+s = patch(s, r'\tnode = rpcMap\.GetNodeFromIndex\(rpcIndex\);\n',
+r'''	{
+		static int s_acroUrl = 0;
+		if (s_acroUrl < 40 && rpcParms.numberOfBitsOfData >= 64)
+		{
+			const int acroOff = incomingBitStream.GetReadOffset();
+			unsigned char acroB[320];
+			memset(acroB, 0, sizeof(acroB));
+			const int acroBits = (int)rpcParms.numberOfBitsOfData;
+			const int acroMax = ((int)sizeof(acroB) - 1) * 8;
+			const int acroTake = acroBits < acroMax ? acroBits : acroMax;
+			incomingBitStream.ReadBits(acroB, acroTake, false);
+			incomingBitStream.SetReadOffset(acroOff);
+			const int acroNb = (acroTake + 7) / 8;
+			for (int i = 0; i + 4 < acroNb; i++)
+			{
+				if (acroB[i] == 'h' && acroB[i + 1] == 't' && acroB[i + 2] == 't' && acroB[i + 3] == 'p')
+				{
+					char acroT[220];
+					int acroN = 0;
+					for (int k = i; k < acroNb && acroN < 200; k++)
+						acroT[acroN++] = (acroB[k] >= 32 && acroB[k] < 127) ? (char)acroB[k] : '.';
+					acroT[acroN] = 0;
+					extern void FLog(const char* fmt, ...);
+					FLog("RPC id=%u mengandung URL: %s", (unsigned int)((uintptr_t)uniqueIdentifier & 0xFF), acroT);
+					s_acroUrl++;
+					break;
+				}
+			}
+		}
+	}
+	node = rpcMap.GetNodeFromIndex(rpcIndex);
+''', 'rakpeer scan url rpc')
+wr(p, s)
+
+p = S + '/net/netgame.cpp'
+s = rd(p)
+s = patch(s, r'(\t\tpacketIdentifier = GetPacketID\(pkt\);\n)',
+r'''		packetIdentifier = GetPacketID(pkt);
+		{
+			static bool s_acroSeenPk[256];
+			if (!s_acroSeenPk[packetIdentifier]) { s_acroSeenPk[packetIdentifier] = true; FLog("PAKET id=%d pertama kali masuk, panjang=%d", (int)packetIdentifier, (int)pkt->length); }
+			static int s_acroPkUrl = 0;
+			if (s_acroPkUrl < 40 && pkt->data && pkt->length > 8)
+			{
+				for (unsigned int i = 0; i + 4 < pkt->length; i++)
+				{
+					if (pkt->data[i] == 'h' && pkt->data[i + 1] == 't' && pkt->data[i + 2] == 't' && pkt->data[i + 3] == 'p')
+					{
+						char acroT[220]; int acroN = 0;
+						for (unsigned int k = i; k < pkt->length && acroN < 200; k++)
+							acroT[acroN++] = (pkt->data[k] >= 32 && pkt->data[k] < 127) ? (char)pkt->data[k] : '.';
+						acroT[acroN] = 0;
+						FLog("PAKET id=%d mengandung URL: %s", (int)packetIdentifier, acroT);
+						s_acroPkUrl++;
+						break;
+					}
+				}
+			}
+		}
+''', 'netgame scan paket')
+wr(p, s)
+print('OK  v4.22: deteksi URL audio di RPC/paket')
