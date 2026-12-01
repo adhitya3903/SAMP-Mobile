@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.20'
+VERSI = 'v4.21'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -3467,3 +3467,51 @@ s = patch(s, r'\(int\) event\.getX\(i\);', '(int) (event.getX(i) * acroScale);',
 s = patch(s, r'\(int\) event\.getY\(i\);', '(int) (event.getY(i) * acroScale);', 'nv sentuh y', count=3)
 wr(p, s)
 print('OK  v4.20: dump RPC tak-terdaftar + render_scale.txt')
+
+
+# ============================================================
+# BAGIAN 46 (v4.21): cache tekstur dari texdb (textdraw & SetMaterial memuat ulang tekstur yang sama tiap kali -> frame patah 300-600 ms)
+# ============================================================
+p = S + '/util/CUtil.cpp'
+s = rd(p)
+s = '#include <unordered_map>\n#include <string>\n' + s
+s = patch(s, r'RwTexture\* CUtil::LoadTextureFromDB\(const char\* dbname, const char\* texture\)\n\{\n',
+r'''RwTexture* CUtil::LoadTextureFromDB(const char* dbname, const char* texture)
+{
+    // cache: tekstur yang sama (db+nama) tidak dimuat ulang dari file; cache menahan 1 referensi sendiri
+    static std::unordered_map<std::string, RwTexture*> s_acroTexCache;
+    std::string acroKey;
+    if (dbname && texture)
+    {
+        acroKey = std::string(dbname) + "|" + texture;
+        auto acroIt = s_acroTexCache.find(acroKey);
+        if (acroIt != s_acroTexCache.end())
+        {
+            if (acroIt->second) ++acroIt->second->refCount;
+            return acroIt->second;
+        }
+    }
+''', 'cutil cache awal')
+s = patch(s, r'(    auto tex = CUtil::GetTexture\(texture\);\n    if\(!tex\)\n    \{\n        // \(log dihapus: terlalu berisik\)\n)        return nullptr;\n    \}\n\n    TextureDatabaseRuntime::Unregister\(db_handle\);\n\n    return tex;',
+r'''    auto tex = CUtil::GetTexture(texture);
+    if(!tex)
+    {
+        // (log dihapus: terlalu berisik)
+        return nullptr;
+    }
+
+    TextureDatabaseRuntime::Unregister(db_handle);
+
+    if (!acroKey.empty())
+    {
+        ++tex->refCount; // referensi milik cache
+        s_acroTexCache[acroKey] = tex;
+    }
+    return tex;''', 'cutil cache akhir')
+wr(p, s)
+
+p = S + '/game/textdraw.cpp'
+s = rd(p)
+s = patch(s, r'   FLog\("%s loaded from %s", szTexture, szSlot\);\n', '', 'textdraw log berisik')
+wr(p, s)
+print('OK  v4.21: cache tekstur texdb')
