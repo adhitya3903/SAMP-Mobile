@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.22'
+VERSI = 'v4.23'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -3585,3 +3585,35 @@ r'''		packetIdentifier = GetPacketID(pkt);
 ''', 'netgame scan paket')
 wr(p, s)
 print('OK  v4.22: deteksi URL audio di RPC/paket')
+
+
+# ============================================================
+# BAGIAN 48 (v4.23): AKAR MASALAH VOICE - integrasi voice ternyata di-comment di fork ini:
+#   main.cpp: Samp::loadStatus = true (Plugin::MainLoop selalu return)
+#   imguiwrapper.cpp: render callback voice (Plugin::OnRender -> MainLoop), device init/free callback
+# ============================================================
+def acro_uncomment(s, start_marker, name):
+    i = s.index(start_marker)
+    j = s.index('*/', i)
+    assert s[i:i+2] == '/*'
+    return s[:i] + s[i+2:j] + s[j+2:], name
+
+p = S + '/main.cpp'
+s = rd(p)
+s, _ = acro_uncomment(s, '/*LogVoice("[dbg:samp:load] : module loading...");', 'main loadStatus')
+wr(p, s)
+
+p = S + '/gui/imguiwrapper.cpp'
+s = rd(p)
+s, _ = acro_uncomment(s, '/*for (const auto& deviceInitCallback : Render::deviceInitCallbacks)', 'imgui deviceInit')
+s, _ = acro_uncomment(s, '/*if (pNetGame) {', 'imgui render callbacks')
+s, _ = acro_uncomment(s, '/*for (const auto& deviceFreeCallback : Render::deviceFreeCallbacks)', 'imgui deviceFree')
+wr(p, s)
+
+p = S + '/voice_new/SpeakerList.cpp'
+s = rd(p)
+s = patch(s, r'ImGui::GetBackgroundDrawList\(\)->AddImage\(\(ImTextureID\)SpeakerList::tSpeakerIcon->raster,',
+          'if (SpeakerList::tSpeakerIcon) ImGui::GetBackgroundDrawList()->AddImage((ImTextureID)SpeakerList::tSpeakerIcon->raster,',
+          'speakerlist guard tekstur null', count=2)
+wr(p, s)
+print('OK  v4.23: voice diaktifkan (loadStatus + render callback)')
