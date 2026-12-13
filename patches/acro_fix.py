@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.23'
+VERSI = 'v4.24'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -3617,3 +3617,58 @@ s = patch(s, r'ImGui::GetBackgroundDrawList\(\)->AddImage\(\(ImTextureID\)Speake
           'speakerlist guard tekstur null', count=2)
 wr(p, s)
 print('OK  v4.23: voice diaktifkan (loadStatus + render callback)')
+
+
+# ============================================================================================
+# BAGIAN 49 (v4.24):
+#  a) Kendaraan REMOTE membaca pad LOKAL: hook ProcessControl kendaraan memanggil fungsi asli dengan
+#     CWorld::PlayerInFocus == 0, jadi CPad::GetSteering/Accelerate/Brake/Horn/Nitro memakai analog HP sendiri.
+#     Gejala: setir/klakson/mundur/NOS lokal "bocor" ke kendaraan pemain lain, klakson/NOS/lean PC tidak tampil benar.
+#     Perbaikan: selama ProcessControl kendaraan yang dikemudikan pemain remote, fokus pad = nomor pemain itu.
+#  b) /q dan /quit ditangani client (seperti client PC): Disconnect resmi lalu keluar -> server mencatat Quit, bukan Timeout/Crash.
+#     Tombol Exit menu juga memakai Disconnect(500) (sebelumnya 0 = notifikasi sering tidak sempat terkirim).
+# ============================================================================================
+p = S + '/game/pad.cpp'
+s = rd(p)
+s = patch(s, r'\(\( void \(\*\)\(CVehicleGTA\*\)\)\(g_libGTASA \+ call_addr \+ \(VER_x32 \? 1 : 0\)\)\)\(pVehicle\);',
+r"""{
+        // v4.24: pad kendaraan remote harus memakai tombol pengemudi remote, bukan analog/tombol lokal
+        uint8_t acDrv = 0;
+        if (pVehicle->pDriver && pVehicle->pDriver != GamePool_FindPlayerPed())
+            acDrv = FindPlayerNumFromPedPtr(pVehicle->pDriver);
+        int acOldFocus = CWorld::PlayerInFocus;
+        bool acRemote = (acDrv != 0 && acOldFocus == 0);
+        if (acRemote)
+        {
+            byteCurPlayer = acDrv;
+            CWorld::PlayerInFocus = acDrv;
+            static int s_acVehLog = 0;
+            if (s_acVehLog < 12 && (RemotePlayerKeys[acDrv].wKeyLR || RemotePlayerKeys[acDrv].bKeys[ePadKeys::KEY_CROUCH] || RemotePlayerKeys[acDrv].bKeys[ePadKeys::KEY_JUMP] || RemotePlayerKeys[acDrv].bKeys[ePadKeys::KEY_FIRE]))
+            {
+                s_acVehLog++;
+                extern void FLog(const char* fmt, ...);
+                FLog("VEH-REMOTE: pemain=%d setir=%d gas=%d rem=%d klakson=%d nos=%d", (int)acDrv, (int)(int16_t)RemotePlayerKeys[acDrv].wKeyLR,
+                     (int)RemotePlayerKeys[acDrv].bKeys[ePadKeys::KEY_SPRINT], (int)RemotePlayerKeys[acDrv].bKeys[ePadKeys::KEY_JUMP],
+                     (int)RemotePlayerKeys[acDrv].bKeys[ePadKeys::KEY_CROUCH], (int)RemotePlayerKeys[acDrv].bKeys[ePadKeys::KEY_FIRE]);
+            }
+        }
+
+        (( void (*)(CVehicleGTA*))(g_libGTASA + call_addr + (VER_x32 ? 1 : 0)))(pVehicle);
+
+        if (acRemote) CWorld::PlayerInFocus = acOldFocus;
+    }""", 'kendaraan remote pakai pad driver remote')
+wr(p, s)
+
+p = S + '/gui/samp_widgets/chat.cpp'
+s = rd(p)
+# /q sudah ditangani client (patch lama), tapi Disconnect(0) tidak sempat mengirim notifikasi -> server melihat Timeout/Crash
+s = patch(s, r'pNetGame->GetRakClient\(\)->Disconnect\(0\);(?=\s*pJavaWrapper->exitGame\(\);)',
+          'pNetGame->GetRakClient()->Disconnect(500);', '/q: disconnect 500')
+wr(p, s)
+
+p = S + '/game/hooks.cpp'
+s = rd(p)
+s = patch(s, r'pNetGame->GetRakClient\(\)->Disconnect\(0\);(?=\s*pJavaWrapper->exitGame\(\);)',
+          'if (pNetGame && pNetGame->GetRakClient()) pNetGame->GetRakClient()->Disconnect(500);', 'menu exit: disconnect 500')
+wr(p, s)
+print('OK  v4.24: pad kendaraan remote + /q keluar bersih')
