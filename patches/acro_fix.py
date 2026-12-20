@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.24'
+VERSI = 'v4.25'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -3672,3 +3672,47 @@ s = patch(s, r'pNetGame->GetRakClient\(\)->Disconnect\(0\);(?=\s*pJavaWrapper->e
           'if (pNetGame && pNetGame->GetRakClient()) pNetGame->GetRakClient()->Disconnect(500);', 'menu exit: disconnect 500')
 wr(p, s)
 print('OK  v4.24: pad kendaraan remote + /q keluar bersih')
+
+
+# ============================================================================================
+# BAGIAN 50 (v4.25): SAMP.ipl (bangunan BeachSide 19597/19800) crash di CColAccel::cacheIPLSection.
+#  Cache collision versi mobile dibuat untuk IPL bawaan; IPL tambahan tidak punya data cache -> baca array di luar batas.
+#  Perbaikan: saat memuat SAMP.ipl, lewati cacheIPLSection (objek tetap dibuat normal, hanya tanpa percepatan cache).
+# ============================================================================================
+p = S + '/game/hooks.cpp'
+s = rd(p)
+s = patch(s, r'void \(\*MainMenuScreen__OnExit\)\(\);',
+r"""#include <strings.h>
+static bool g_acroLoadingSampIpl = false;
+void (*CFileLoader__LoadScene)(const char*);
+void CFileLoader__LoadScene_hook(const char* path)
+{
+	bool acSamp = false;
+	if (path)
+	{
+		size_t n = strlen(path);
+		if (n >= 8 && strcasecmp(path + n - 8, "samp.ipl") == 0) acSamp = true;
+	}
+	if (acSamp)
+	{
+		extern void FLog(const char* fmt, ...);
+		FLog("IPL: memuat %s (cache collision dilewati)", path);
+	}
+	g_acroLoadingSampIpl = acSamp;
+	CFileLoader__LoadScene(path);
+	g_acroLoadingSampIpl = false;
+}
+void (*CColAccel__cacheIPLSection)(void**, int);
+void CColAccel__cacheIPLSection_hook(void** entities, int count)
+{
+	if (g_acroLoadingSampIpl) return;
+	CColAccel__cacheIPLSection(entities, count);
+}
+
+void (*MainMenuScreen__OnExit)();""", 'hook LoadScene/cacheIPLSection')
+s = patch(s, r'CHook::InlineHook\("_ZN14MainMenuScreen6OnExitEv", &MainMenuScreen__OnExit_hook, &MainMenuScreen__OnExit\);',
+r"""CHook::InlineHook("_ZN14MainMenuScreen6OnExitEv", &MainMenuScreen__OnExit_hook, &MainMenuScreen__OnExit);
+    CHook::InlineHook("_ZN11CFileLoader9LoadSceneEPKc", &CFileLoader__LoadScene_hook, &CFileLoader__LoadScene);
+    CHook::InlineHook("_ZN9CColAccel15cacheIPLSectionEPP7CEntityi", &CColAccel__cacheIPLSection_hook, &CColAccel__cacheIPLSection);""", 'pasang hook IPL')
+wr(p, s)
+print('OK  v4.25: SAMP.ipl dilewati dari cache collision')
