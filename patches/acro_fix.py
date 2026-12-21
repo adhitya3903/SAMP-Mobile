@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.25'
+VERSI = 'v4.26'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -3716,3 +3716,105 @@ r"""CHook::InlineHook("_ZN14MainMenuScreen6OnExitEv", &MainMenuScreen__OnExit_ho
     CHook::InlineHook("_ZN9CColAccel15cacheIPLSectionEPP7CEntityi", &CColAccel__cacheIPLSection_hook, &CColAccel__cacheIPLSection);""", 'pasang hook IPL')
 wr(p, s)
 print('OK  v4.25: SAMP.ipl dilewati dari cache collision')
+
+
+# ============================================================================================
+# BAGIAN 51 (v4.26): objek SAMP.ipl (parkiran/basement BeachSide) tembus karena collision (slot COL "AllSAMPCOLs")
+#  belum termuat untuk entity IPL. Setelah masuk server: pastikan slot COL dimuat & dipertahankan, lalu
+#  daftarkan ulang entity ke dunia. Semua langkah dicatat di log ("SAMPIPL ...") untuk diagnosa.
+# ============================================================================================
+p = S + '/game/hooks.cpp'
+s = rd(p)
+s = patch(s, r'void \(\*CColAccel__cacheIPLSection\)\(void\*\*, int\);',
+r"""void* g_acroSampEnt[64];
+int g_acroSampMdl[64];
+int g_acroSampEntN = 0;
+void (*CColAccel__cacheIPLSection)(void**, int);""", 'global entity SAMP.ipl')
+s = patch(s, r'if \(g_acroLoadingSampIpl\) return;',
+r"""if (g_acroLoadingSampIpl)
+	{
+		g_acroSampEntN = (count > 64) ? 64 : count;
+		if (g_acroSampEntN < 0) g_acroSampEntN = 0;
+		for (int i = 0; i < g_acroSampEntN; i++)
+		{
+			g_acroSampEnt[i] = entities[i];
+			g_acroSampMdl[i] = entities[i] ? (int)((CEntityGTA*)entities[i])->m_nModelIndex : -1;
+		}
+		return;
+	}""", 'simpan entity SAMP.ipl')
+s = patch(s, r'void \(\*MainMenuScreen__OnExit\)\(\);',
+r"""#include <time.h>
+void AcroSampIplTick()
+{
+	if (g_acroSampEntN <= 0 || !pNetGame) return;
+	static double s_last = 0.0;
+	static int s_runs = 0;
+	static int s_slot = -2;
+	static bool s_ref = false;
+	static bool s_done = false;
+	if (s_done || s_runs >= 40) return;
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	double now = ts.tv_sec + ts.tv_nsec * 1e-9;
+	if (now - s_last < (s_runs < 6 ? 3.0 : 10.0)) return;
+	s_last = now;
+	s_runs++;
+	extern void FLog(const char* fmt, ...);
+	if (s_slot == -2)
+	{
+		s_slot = CHook::CallFunction<int>("_ZN9CColStore11FindColSlotEPKc", (const char*)"AllSAMPCOLs");
+		FLog("SAMPIPL: slot COL AllSAMPCOLs = %d, entity = %d", s_slot, g_acroSampEntN);
+	}
+	if (s_slot >= 0 && s_runs <= 3)
+	{
+		float* bb = CHook::CallFunction<float*>("_ZN9CColStore14GetBoundingBoxEi", s_slot);
+		if (bb) FLog("SAMPIPL: bounds slot %.1f %.1f %.1f %.1f", bb[0], bb[1], bb[2], bb[3]);
+	}
+	int nNull = 0, nOk = 0;
+	CEntityGTA* first = nullptr;
+	for (int i = 0; i < g_acroSampEntN; i++)
+	{
+		CEntityGTA* e = (CEntityGTA*)g_acroSampEnt[i];
+		if (!e || (int)e->m_nModelIndex != g_acroSampMdl[i]) continue;
+		CBaseModelInfo* mi = CModelInfo::GetModelInfo(e->m_nModelIndex);
+		void* col = mi ? (void*)mi->GetColModel() : nullptr;
+		if (!first) first = e;
+		if (col) nOk++; else nNull++;
+		if (s_runs <= 6) FLog("SAMPIPL[%d] model=%d col=%p usesCol=%d", i, (int)e->m_nModelIndex, col, (int)e->m_bUsesCollision);
+	}
+	if (!first) return;
+	if (nNull > 0)
+	{
+		if (s_slot < 0) return;
+		if (!s_ref) { CHook::CallFunction<void>("_ZN9CColStore6AddRefEi", s_slot); s_ref = true; }
+		CStreaming::RequestModel(RESOURCE_ID_COL + s_slot, STREAMING_KEEP_IN_MEMORY);
+		CStreaming::LoadAllRequestedModels(false);
+		FLog("SAMPIPL: collision diminta (tanpa col=%d)", nNull);
+		return;
+	}
+	for (int i = 0; i < g_acroSampEntN; i++)
+	{
+		CEntityGTA* e = (CEntityGTA*)g_acroSampEnt[i];
+		if (!e || (int)e->m_nModelIndex != g_acroSampMdl[i]) continue;
+		CWorld::Remove(e);
+		CWorld::Add(e);
+	}
+	FLog("SAMPIPL: collision ada (%d), entity didaftarkan ulang", nOk);
+	s_done = true;
+}
+
+void (*MainMenuScreen__OnExit)();""", 'tick SAMP.ipl')
+wr(p, s)
+
+p = S + '/game/game.cpp'
+s = rd(p)
+s = patch(s, r'void CGame::Process\(\) \{',
+r"""void AcroSampIplTick();
+void CGame::Process() {""", 'deklarasi tick')
+s = patch(s, r'ProcessMainThreadTasks\(\);\s*uint32_t CurrentTimeInCycles;',
+r"""AcroSampIplTick();
+    ProcessMainThreadTasks();
+
+    uint32_t CurrentTimeInCycles;""", 'panggil tick')
+wr(p, s)
+print('OK  v4.26: collision objek SAMP.ipl (muat slot COL + daftar ulang entity)')
