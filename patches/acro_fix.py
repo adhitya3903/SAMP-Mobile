@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.26'
+VERSI = 'v4.28'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -3818,3 +3818,145 @@ r"""AcroSampIplTick();
     uint32_t CurrentTimeInCycles;""", 'panggil tick')
 wr(p, s)
 print('OK  v4.26: collision objek SAMP.ipl (muat slot COL + daftar ulang entity)')
+
+
+# ============================================================================================
+# BAGIAN 52 (v4.27): crash acak saat loading gta.dat di CColAccel::cacheIPLSection (fault 0x28).
+#  Penyebab: file cache collision CINFO.BIN bisa basi/rusak (IDE/IPL berubah, game ditutup paksa saat menulis),
+#  lalu dibaca ulang -> indeks entity di luar batas. Perbaikan: file cache lama tidak pernah dibaca;
+#  game selalu memakai jalur "bangun ulang" (jalur yang sama seperti peluncuran pertama), sedikit lebih lambat loading.
+# ============================================================================================
+p = S + '/game/hooks.cpp'
+s = rd(p)
+s = patch(s, r'void \(\*MainMenuScreen__OnExit\)\(\);',
+r"""FILE* (*CFileMgr__OpenFile_orig)(const char*, const char*);
+FILE* CFileMgr__OpenFile_acro(const char* path, const char* mode)
+{
+	if (path && mode && mode[0] == 'r' && strcasestr(path, "CINFO.BIN"))
+	{
+		extern void FLog(const char* fmt, ...);
+		FLog("ColAccel: cache collision lama diabaikan (bangun ulang)");
+		return nullptr;
+	}
+	return CFileMgr__OpenFile_orig(path, mode);
+}
+
+void (*MainMenuScreen__OnExit)();""", 'hook OpenFile CINFO.BIN')
+s = patch(s, r'CHook::InlineHook\("_ZN11CFileLoader9LoadSceneEPKc", &CFileLoader__LoadScene_hook, &CFileLoader__LoadScene\);',
+r"""CHook::InlineHook("_ZN11CFileLoader9LoadSceneEPKc", &CFileLoader__LoadScene_hook, &CFileLoader__LoadScene);
+    CHook::InlineHook("_ZN8CFileMgr8OpenFileEPKcS1_", &CFileMgr__OpenFile_acro, &CFileMgr__OpenFile_orig);""", 'pasang hook OpenFile')
+wr(p, s)
+print('OK  v4.27: cache CINFO.BIN tidak dibaca (anti crash acak loading)')
+
+
+# ============================================================================================
+# BAGIAN 53 (v4.28): objek bawaan SA-MP PC dipasang client sendiri sebagai objek biasa (collision pasti jalan):
+#  - gedung bawaan model 6391 (BeachSide) disembunyikan, diganti objek 19596 (LSBeachSide, pintu terbuka)
+#  - interior 19597 dan parkiran basement 19800 (isi SAMP.ipl PC)
+#  Dibuat saat pemain dekat (<350 m), dihapus saat jauh (>600 m) atau diskonek. Butuh baris 19596 di SAMP.ide aktif.
+# ============================================================================================
+p = S + '/game/hooks.cpp'
+s = rd(p)
+s = patch(s, r'void \(\*MainMenuScreen__OnExit\)\(\);',
+r"""#include "object.h"
+static CObject* g_acroDefObj[3] = {nullptr, nullptr, nullptr};
+static bool g_acroDefTried[3] = {false, false, false};
+static bool g_acroDefHaveShell = false;
+static float g_acroShellPos[3] = {0, 0, 0};
+static bool g_acroDefRemoved = false;
+void AcroDefaultObjectsTick()
+{
+	extern void FLog(const char* fmt, ...);
+	static double s_last = 0.0;
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	double now = ts.tv_sec + ts.tv_nsec * 1e-9;
+	if (now - s_last < 1.0) return;
+	s_last = now;
+
+	if (!pNetGame)
+	{
+		for (int i = 0; i < 3; i++)
+		{
+			if (g_acroDefObj[i] && g_acroDefObj[i]->m_pEntity) delete g_acroDefObj[i];
+			g_acroDefObj[i] = nullptr;
+			g_acroDefTried[i] = false;
+		}
+		return;
+	}
+	CPedGTA* pPlayer = GamePool_FindPlayerPed();
+	if (!pPlayer) return;
+	const CVector& pp = ((CEntityGTA*)pPlayer)->GetPosition();
+	float dx = pp.x - 280.297f, dy = pp.y + 1606.2f;
+	float d2 = dx * dx + dy * dy;
+
+	if (!g_acroDefHaveShell && d2 < 600.0f * 600.0f)
+	{
+		for (int i = 0; i < GetBuildingPool()->m_nSize; i++)
+		{
+			CEntityGTA* e = GetBuildingPool()->GetAt(i);
+			if (!e || e->m_nModelIndex != 6391) continue;
+			const CVector& ep = e->GetPosition();
+			float ex = ep.x - 280.297f, ey = ep.y + 1606.2f;
+			if (ex * ex + ey * ey > 300.0f * 300.0f || ep.z < -500.0f) continue;
+			g_acroShellPos[0] = ep.x; g_acroShellPos[1] = ep.y; g_acroShellPos[2] = ep.z;
+			g_acroDefHaveShell = true;
+			FLog("DEFOBJ: gedung 6391 ketemu di %.2f %.2f %.2f heading=%.2f", ep.x, ep.y, ep.z, e->GetHeading());
+			break;
+		}
+	}
+	if (g_acroDefHaveShell && !g_acroDefRemoved)
+	{
+		RwV3d rv;
+		rv.x = g_acroShellPos[0]; rv.y = g_acroShellPos[1]; rv.z = g_acroShellPos[2];
+		RemoveBuilding(6391, rv, 40.0f);
+		RemoveBuilding(6391, rv, 40.0f);
+		g_acroDefRemoved = true;
+		FLog("DEFOBJ: gedung bawaan 6391 disembunyikan");
+	}
+
+	if (d2 > 600.0f * 600.0f)
+	{
+		for (int i = 0; i < 3; i++)
+		{
+			if (g_acroDefObj[i] && g_acroDefObj[i]->m_pEntity) delete g_acroDefObj[i];
+			g_acroDefObj[i] = nullptr;
+			g_acroDefTried[i] = false;
+		}
+		return;
+	}
+	if (d2 > 350.0f * 350.0f) return;
+
+	static const int kModel[3] = {19596, 19597, 19800};
+	for (int i = 0; i < 3; i++)
+	{
+		if (g_acroDefObj[i] || g_acroDefTried[i]) continue;
+		if (i == 0 && !g_acroDefHaveShell) continue;
+		g_acroDefTried[i] = true;
+		if (!CModelInfo::GetModelInfo(kModel[i]))
+		{
+			FLog("DEFOBJ: model %d tidak ada di SAMP.ide (dilewati)", kModel[i]);
+			continue;
+		}
+		CVector pos, rot(0.0f, 0.0f, 0.0f);
+		if (i == 0) pos = CVector(g_acroShellPos[0], g_acroShellPos[1], g_acroShellPos[2]);
+		else if (i == 1) pos = CVector(280.29688f, -1606.20313f, 72.39844f);
+		else pos = CVector(280.297f, -1606.2f, 22.3984f);
+		CObject* o = new CObject(kModel[i], pos, rot, 299.0f, 0);
+		if (o->m_pEntity) { g_acroDefObj[i] = o; FLog("DEFOBJ: objek %d dibuat", kModel[i]); }
+		else FLog("DEFOBJ: objek %d gagal dibuat", kModel[i]);
+	}
+}
+
+void (*MainMenuScreen__OnExit)();""", 'objek bawaan SA-MP')
+wr(p, s)
+
+p = S + '/game/game.cpp'
+s = rd(p)
+s = patch(s, r'void AcroSampIplTick\(\);', r"""void AcroSampIplTick();
+void AcroDefaultObjectsTick();""", 'deklarasi tick objek')
+s = patch(s, r'AcroSampIplTick\(\);\s*ProcessMainThreadTasks\(\);', r"""AcroSampIplTick();
+    AcroDefaultObjectsTick();
+    ProcessMainThreadTasks();""", 'panggil tick objek')
+wr(p, s)
+print('OK  v4.28: objek bawaan SA-MP (gedung BeachSide terbuka + interior + parkiran) dibuat client')
