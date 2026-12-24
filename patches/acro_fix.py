@@ -3780,6 +3780,7 @@ s += r'''
 #include <atomic>
 #include <vector>
 
+extern CNetGame* pNetGame;
 static std::atomic<bool> g_acroRconLogged(false);
 static std::string g_acroRconPass;
 static std::mutex g_acroRconMtx;
@@ -3982,7 +3983,7 @@ r"""std::string font_path = string_format("%sfonts/%s", g_pszStorage, FONT_NAME)
 	}
 	FLog("Font UI dipakai: %s", font_path.c_str());""", 'font utama dari files/fonts')
 if '#include <unistd.h>' not in s:
-    s = '#include <unistd.h>\n' + s
+    s = s.replace('#include <chrono>', '#include <chrono>\n#include <unistd.h>', 1)  # jangan di depan BOM
 wr(p, s)
 print('OK  v4.29: font UI dari files/fonts (cadangan SAMP/fonts / font sistem)')
 
