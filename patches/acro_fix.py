@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.29'
+VERSI = 'v4.30'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -4482,3 +4482,407 @@ r"""{
 		}""", 'event paintjob')
 wr(p, s)
 print('OK  v4.29: perbaikan kendaraan + komponen langsung')
+
+
+# ============================================================================================
+# BAGIAN 59 (v4.30): warna kendaraan ID 128-255 (mis. 211 ungu, 222 oren).
+#  Penyebab: tabel warna bawaan libGTASA (CVehicleModelInfo::ms_vehicleColourTable) hanya 128 entri (0x200 byte),
+#  tepat di belakangnya ada data lain -> indeks >= 128 membaca memori acak (hitam / glitch).
+#  Perbaikan: semua pembaca tabel itu lewat satu slot GOT; slot dialihkan ke tabel 256 entri milik kita
+#  (isi: 128 entri asli game + 128 entri SA-MP dari vehicleColoursTable.h).
+# ============================================================================================
+p = S + '/game/hooks.cpp'
+s = rd(p)
+s = patch(s, r'(void InstallHooks\(\)\s*\{)',
+r"""static uint32_t g_acroVehColours[256];
+#include "vehicleColoursTable.h"
+static void AcroInstallColourTable()
+{
+	uintptr_t gotSlot = g_libGTASA + (VER_x32 ? 0x67764C : 0x84CCD8); // GOT: CVehicleModelInfo::ms_vehicleColourTable
+	uintptr_t origAddr = *(uintptr_t*)gotSlot;
+	for (int i = 0; i < 256; i++) g_acroVehColours[i] = VehicleColoursTableRGBA[i];
+	// 128 entri pertama: pakai isi asli game bila sudah terisi (carcols.dat), kalau belum pakai tabel standar
+	if (origAddr && origAddr != (uintptr_t)g_acroVehColours)
+	{
+		uint32_t* orig = (uint32_t*)origAddr;
+		if (orig[1] != 0) for (int i = 0; i < 128; i++) g_acroVehColours[i] = orig[i];
+	}
+	CHook::Write(gotSlot, (uint32_t*)g_acroVehColours);
+	FLog("WARNA: tabel warna kendaraan dialihkan ke 256 entri (asli=%p, baru=%p, warna[211]=%08X, warna[222]=%08X)",
+		(void*)origAddr, (void*)g_acroVehColours, g_acroVehColours[211], g_acroVehColours[222]);
+}
+
+void InstallHooks()
+{
+	AcroInstallColourTable();""", 'tabel warna 256')
+# guard pool null di jalur damage (spam tinju)
+s = patch(s, r'return pNetGame->GetActorPool\(\)->FindIDFromGtaPtr\(pPed\);',
+r"""if (pNetGame->GetActorPool()) return pNetGame->GetActorPool()->FindIDFromGtaPtr(pPed);""", 'guard actor pool')
+s = patch(s, r'if \(pPlayerPool->GetAt\(PlayerID\)->IsNPC\(\)\)\s+return true;',
+r"""{
+				CRemotePlayer* pRP = pPlayerPool->GetAt(PlayerID);
+				if (pRP && pRP->IsNPC()) return true;
+			}""", 'guard npc')
+s = patch(s, r'PlayerID == INVALID_PLAYER_ID \|\|\s+pPlayerPool->GetAt\(PlayerID\)->m_byteTeam != byteTeam',
+r"""PlayerID == INVALID_PLAYER_ID || !pPlayerPool->GetAt(PlayerID) ||
+		pPlayerPool->GetAt(PlayerID)->m_byteTeam != byteTeam""", 'guard team')
+s = patch(s, r'(bool ComputeDamageResponse\(CPedDamageResponseCalculator\* calculator, CPedGTA\* pPed\)\s*\{)',
+r"""bool ComputeDamageResponse(CPedDamageResponseCalculator* calculator, CPedGTA* pPed)
+{
+	{
+		static uint32_t s_lastDmgLog = 0;
+		uint32_t nowT = GetTickCount();
+		if (nowT - s_lastDmgLog > 250 && calculator)
+		{
+			s_lastDmgLog = nowT;
+			FLog("DMG: damager=%p ped=%p weapon=%d piece=%d factor=%.2f", (void*)calculator->m_pDamager, (void*)pPed,
+				(int)calculator->m_weaponType, (int)calculator->m_pedPieceType, calculator->m_fDamageFactor);
+		}
+	}""", 'log damage')
+wr(p, s)
+print('OK  v4.30: warna kendaraan 128-255 + guard damage')
+
+
+# ============================================================================================
+# BAGIAN 60 (v4.30): handsup & jongkok terlihat dua arah, stop dengan Space/Jump.
+#  Penyebab: (1) CPlayerPed::HasHandsUp() selalu false -> Android tidak pernah mengirim special action HANDSUP;
+#  (2) CRemotePlayer::ProcessSpecialActions dan ProcessAnimation sudah dikomentari -> special action / "stop anim"
+#  dari PC tidak pernah diterapkan di Android (PC jongkok / handsup tetap berdiri, stop pakai Space tidak berpengaruh).
+#  Sekarang: handsup dilacak (flag), remote special action DUCK & HANDSUP diterapkan saat berubah (tepi), dan bila
+#  PC mengirim "tanpa animasi" setelah animasi dari server, animasi di Android dihentikan. Semua dicatat di log.
+# ============================================================================================
+p = S + '/game/playerped.cpp'
+s = rd(p)
+s = patch(s, r'(int CPlayerPed::HasHandsUp\(\)\s*\{)',
+r"""int CPlayerPed::HasHandsUp()
+{
+	extern bool AcroHandsUpActive(CPlayerPed* ped);
+	return AcroHandsUpActive(this) ? 1 : 0;
+}
+
+int CPlayerPed::HasHandsUp_OLD()
+{""", 'hasHandsUp')
+s = patch(s, r'(ScriptCommand\(&task_hands_up, m_dwGTAId, -1\);)',
+r"""ScriptCommand(&task_hands_up, m_dwGTAId, -1);
+	{
+		extern void AcroHandsUpStarted(CPlayerPed* ped);
+		AcroHandsUpStarted(this);
+	}""", 'handsUp start')
+wr(p, s)
+
+p = S + '/game/playerped.h'
+s = rd(p)
+s = patch(s, r'(\tint HasHandsUp\(\);)', "\tint HasHandsUp();\n\tint HasHandsUp_OLD();", 'hdr hasHandsUp')
+wr(p, s)
+
+p = S + '/net/localplayer.cpp'
+s = rd(p)
+s = patch(s, r'(m_pPlayerPed->iSpecialAction = byteSpecialAction;)',
+r"""m_pPlayerPed->iSpecialAction = byteSpecialAction;
+	{
+		extern void AcroHandsUpSpecial(CPlayerPed* ped, uint8_t action);
+		AcroHandsUpSpecial(m_pPlayerPed, byteSpecialAction);
+	}""", 'handsup special')
+# stop handsup dengan Space/Jump (di fungsi sync anim)
+s = patch(s, r'(\t// format "tidak ada animasi" milik SA-MP: bit31 = 1)',
+r"""	{
+		extern void AcroHandsUpKeys(CPlayerPed* ped, uint16_t wKeys);
+		AcroHandsUpKeys(ped, wKeys);
+	}
+
+	// format "tidak ada animasi" milik SA-MP: bit31 = 1""", 'handsup keys')
+s += r'''
+
+// ===================================================================== ACRO v4.30: handsup lokal
+static bool g_acroHandsUp = false;
+static uint32_t g_acroHandsUpTick = 0;
+
+static bool AcroIsLocalPed(CPlayerPed* ped)
+{
+	if (!ped || !pNetGame || !pNetGame->GetPlayerPool() || !pNetGame->GetPlayerPool()->GetLocalPlayer()) return false;
+	return pNetGame->GetPlayerPool()->GetLocalPlayer()->GetPlayerPed() == ped;
+}
+
+bool AcroHandsUpActive(CPlayerPed* ped)
+{
+	if (!g_acroHandsUp || !AcroIsLocalPed(ped)) return false;
+	if (ped->IsInVehicle() || ped->IsDead())
+	{
+		FLog("HANDSUP: berhenti (di kendaraan / mati)");
+		g_acroHandsUp = false;
+		return false;
+	}
+	return true;
+}
+
+void AcroHandsUpStarted(CPlayerPed* ped)
+{
+	if (!AcroIsLocalPed(ped)) return;
+	g_acroHandsUp = true;
+	g_acroHandsUpTick = GetTickCount();
+	FLog("HANDSUP: mulai (lokal) -> special action HANDSUP dikirim ke server");
+}
+
+void AcroHandsUpSpecial(CPlayerPed* ped, uint8_t action)
+{
+	if (action != SPECIAL_ACTION_HANDSUP && g_acroHandsUp && AcroIsLocalPed(ped))
+	{
+		FLog("HANDSUP: dihentikan server (special action %d)", (int)action);
+		g_acroHandsUp = false;
+		ped->ClearAllTasks();
+	}
+}
+
+void AcroHandsUpKeys(CPlayerPed* ped, uint16_t wKeys)
+{
+	if (!g_acroHandsUp || !AcroIsLocalPed(ped)) return;
+	if (GetTickCount() - g_acroHandsUpTick > 500 && (wKeys & (8 | 32)))
+	{
+		FLog("HANDSUP: dihentikan oleh tombol (keys=%d)", (int)wKeys);
+		g_acroHandsUp = false;
+		ped->ClearAllTasks();
+	}
+}
+'''
+wr(p, s)
+
+# ---- remote: terapkan special action & stop anim
+p = S + '/net/remoteplayer.cpp'
+s = rd(p)
+s = patch(s, r'//ProcessSpecialActions\(m_ofSync\.byteSpecialAction\);',
+r"""{
+				extern void AcroRemoteSpecial(CRemotePlayer* rp, uint8_t sa);
+				AcroRemoteSpecial(this, m_ofSync.byteSpecialAction);
+			}""", 'remote special')
+s = patch(s, r'//ProcessAnimation\(\);',
+r"""{
+					extern void AcroRemoteAnimCheck(CRemotePlayer* rp, uint32_t dwAnim);
+					AcroRemoteAnimCheck(this, m_ofSync.dwAnimation);
+				}""", 'remote anim check')
+s += r'''
+
+// ===================================================================== ACRO v4.30: special action & stop-anim pemain remote
+#include <unordered_map>
+struct AcroRemState
+{
+	CPlayerPed* ped;
+	int last;
+	uint32_t lastApply;
+	uint32_t noneSince;
+};
+static std::unordered_map<CRemotePlayer*, AcroRemState> g_acroRemState;
+
+static AcroRemState& AcroRemGet(CRemotePlayer* rp, CPlayerPed* ped)
+{
+	AcroRemState& st = g_acroRemState[rp];
+	if (st.ped != ped)
+	{
+		st.ped = ped;
+		st.last = 0;
+		st.lastApply = 0;
+		st.noneSince = 0;
+	}
+	return st;
+}
+
+void AcroRemoteSpecial(CRemotePlayer* rp, uint8_t sa)
+{
+	if (!rp) return;
+	CPlayerPed* ped = rp->GetPlayerPed();
+	if (!ped || !ped->m_pPed || !ped->m_pPed->IsAdded() || ped->IsInVehicle()) return;
+
+	AcroRemState& st = AcroRemGet(rp, ped);
+	uint32_t now = GetTickCount();
+
+	if (st.last != (int)sa)
+	{
+		FLog("SPECIAL: pemain %d special action %d -> %d", (int)rp->GetID(), st.last, (int)sa);
+		if (st.last == SPECIAL_ACTION_DUCK && sa != SPECIAL_ACTION_DUCK) ped->ResetCrouch();
+		if (st.last == SPECIAL_ACTION_HANDSUP && sa != SPECIAL_ACTION_HANDSUP) ped->ClearAllTasks();
+		if (sa == SPECIAL_ACTION_DUCK) { ped->ApplyCrouch(); st.lastApply = now; }
+		if (sa == SPECIAL_ACTION_HANDSUP) { ped->HandsUp(); st.lastApply = now; }
+		st.last = (int)sa;
+		return;
+	}
+
+	// pertahankan pose (task bisa terputus oleh sync tombol dari PC)
+	if (now - st.lastApply > 400)
+	{
+		if (sa == SPECIAL_ACTION_DUCK && !ped->IsCrouching())
+		{
+			FLog("SPECIAL: pemain %d jongkok diterapkan ulang", (int)rp->GetID());
+			ped->ApplyCrouch();
+			st.lastApply = now;
+		}
+		else if (sa == SPECIAL_ACTION_HANDSUP && !ped->IsAnimationPlaying((char*)"handsup"))
+		{
+			FLog("SPECIAL: pemain %d handsup diterapkan ulang", (int)rp->GetID());
+			ped->HandsUp();
+			st.lastApply = now;
+		}
+	}
+}
+
+// dipanggil dari AcroAnimTrack untuk ped remote (animasi dipasang server)
+static std::unordered_map<CPlayerPed*, uint32_t> g_acroRemAnimStart;
+void AcroRemoteAnimStarted(CPlayerPed* ped)
+{
+	if (ped) g_acroRemAnimStart[ped] = GetTickCount();
+}
+
+void AcroRemoteAnimCheck(CRemotePlayer* rp, uint32_t dwAnim)
+{
+	if (!rp) return;
+	CPlayerPed* ped = rp->GetPlayerPed();
+	if (!ped || !ped->m_pPed || !ped->m_pPed->IsAdded()) return;
+	auto it = g_acroRemAnimStart.find(ped);
+	if (it == g_acroRemAnimStart.end()) return;
+
+	AcroRemState& st = AcroRemGet(rp, ped);
+	uint32_t now = GetTickCount();
+	uint32_t dw = dwAnim;
+	bool none = (dw >> 31) != 0; // hanya klien PC/Android baru mengirim bit31; klien lama mengirim 0 -> diabaikan
+
+	if (!none) { st.noneSince = 0; return; }
+	if (st.noneSince == 0) { st.noneSince = now; return; }
+	if (now - st.noneSince > 500 && now - it->second > 800)
+	{
+		FLog("ANIM: pemain %d: PC mengirim 'tanpa animasi' -> animasi dihentikan", (int)rp->GetID());
+		ped->PlayAnimationFromIndex(0, 4.0f);
+		g_acroRemAnimStart.erase(it);
+		st.noneSince = 0;
+	}
+}
+'''
+wr(p, s)
+
+# ApplyAnimation untuk pemain remote ikut dicatat
+p = S + '/net/localplayer.cpp'
+s = rd(p)
+s = patch(s, r'(\tif \(pNetGame->GetPlayerPool\(\)->GetLocalPlayer\(\)->GetPlayerPed\(\) != ped\) return;\n)',
+r"""	if (pNetGame->GetPlayerPool()->GetLocalPlayer()->GetPlayerPed() != ped)
+	{
+		extern void AcroRemoteAnimStarted(CPlayerPed* ped);
+		AcroRemoteAnimStarted(ped);
+		return;
+	}
+""", 'catat anim remote')
+wr(p, s)
+print('OK  v4.30: handsup/jongkok dua arah + stop anim remote')
+
+
+# ============================================================================================
+# BAGIAN 61 (v4.30): tab list - angka sampah & warna salah pada pembukaan pertama.
+#  Penyebab: m_iPlayerScores/m_dwPlayerPings tidak pernah diinisialisasi, dan data skor/ping baru datang lewat RPC
+#  setelah daftar sudah digambar. Sekarang diinisialisasi 0 dan daftar dibangun ulang begitu RPC skor/ping tiba.
+# ============================================================================================
+p = S + '/net/playerpool.cpp'
+s = rd(p)
+s = patch(s, r'(m_pLocalPlayer = new CLocalPlayer\(\);)',
+r"""m_pLocalPlayer = new CLocalPlayer();
+	memset(m_iPlayerScores, 0, sizeof(m_iPlayerScores));
+	memset(m_dwPlayerPings, 0, sizeof(m_dwPlayerPings));
+	memset(m_szPlayerNames, 0, sizeof(m_szPlayerNames));""", 'init skor/ping')
+wr(p, s)
+
+p = S + '/net/netrpc.cpp'
+s = rd(p)
+s = patch(s, r'(pPlayerPool->UpdatePlayerPing\(playerId, iPlayerPing\);\s*\})',
+r"""pPlayerPool->UpdatePlayerPing(playerId, iPlayerPing);
+	}
+	{
+		extern volatile uint32_t g_acroScoreRev;
+		g_acroScoreRev++;
+	}""", 'rev skor')
+wr(p, s)
+
+p = S + '/gui/samp_widgets/playertablist.cpp'
+s = rd(p)
+s = patch(s, r'(extern CNetGame\* pNetGame;)',
+r"""extern CNetGame* pNetGame;
+volatile uint32_t g_acroScoreRev = 0;
+static uint32_t g_acroScoreSeen = 0;""", 'rev var')
+s = patch(s, r'(\tpNetGame->UpdatePlayerScoresAndPings\(\);\n)',
+"\tpNetGame->UpdatePlayerScoresAndPings();\n\tg_acroScoreSeen = g_acroScoreRev;\n", 'rev seen')
+s = patch(s, r'(\t\t\tdata <<\n\t\t\t\t/\* playerid \*/\n\t\t\t\tremoteColorTag)',
+r"""FLog("TAB: id=%d nama=%s warna=%s skor=%d ping=%d", i, pPlayerPool->GetPlayerName(i), remoteColorTag.c_str(),
+				pPlayerPool->GetPlayerScore(i), pPlayerPool->GetPlayerPing(i));
+
+			data <<
+				/* playerid */
+				remoteColorTag""", 'log tab')
+s = patch(s, r'(void PlayerTabList::draw\(ImGuiRenderer\* renderer\)\s*\{)',
+r"""void PlayerTabList::draw(ImGuiRenderer* renderer)
+{
+	if (g_acroScoreSeen != g_acroScoreRev && m_tabList != nullptr && pNetGame)
+	{
+		// skor/ping baru tiba dari server -> bangun ulang daftar
+		g_acroScoreSeen = g_acroScoreRev;
+		FLog("TAB: skor/ping baru dari server, daftar dibangun ulang");
+		this->removeChild(m_tabList);
+		m_tabList = new TabListWidget();
+		this->addChild(m_tabList);
+		this->assemble();
+		this->performLayout();
+	}""", 'rebuild tab')
+wr(p, s)
+print('OK  v4.30: tab list')
+
+
+# ============================================================================================
+# BAGIAN 62 (v4.30): bar darah/armor di atas kepala pemain yang diam di motor ikut bergetar/"scrolling".
+#  Perbaikan: posisi tulang kepala diberi zona mati (jitter kecil diabaikan) dan status armor (bar tambahan yang menggeser
+#  bar darah) harus stabil 400 ms sebelum berubah. Perubahan darah/armor dicatat di log ("TAG: ...").
+# ============================================================================================
+p = S + '/playertags.cpp'
+s = rd(p)
+s = patch(s, r'(void CPlayerTags::Render\(ImGuiRenderer\* renderer\)\s*\{)',
+r"""struct AcroTagState
+{
+	bool hasPos;
+	float px, py, pz;
+	bool armourShown;
+	uint32_t armourSince;
+	float lastHealth, lastArmour;
+};
+static AcroTagState g_acroTag[MAX_PLAYERS];
+
+static float AcroStableArmour(PLAYERID id, float health, float armour)
+{
+	if (id >= MAX_PLAYERS) return armour;
+	AcroTagState& t = g_acroTag[id];
+	uint32_t now = GetTickCount();
+	if (t.lastHealth != health || t.lastArmour != armour)
+	{
+		FLog("TAG: pemain %d darah=%.1f armor=%.1f", (int)id, health, armour);
+		t.lastHealth = health;
+		t.lastArmour = armour;
+	}
+	bool want = armour > 0.0f;
+	if (want == t.armourShown) t.armourSince = 0;
+	else if (t.armourSince == 0) t.armourSince = now;
+	else if (now - t.armourSince > 400) { t.armourShown = want; t.armourSince = 0; }
+	if (!t.armourShown) return 0.0f;
+	return armour > 1.0f ? armour : 1.0f;
+}
+
+void CPlayerTags::Render(ImGuiRenderer* renderer)
+{""", 'tag helper')
+s = patch(s, r'(\t\t\t\t\t\t\tpPlayerPed->GetBonePosition\(8, &vecPos\);)',
+r"""pPlayerPed->GetBonePosition(8, &vecPos);
+							{
+								AcroTagState& t = g_acroTag[playerId];
+								float dx = vecPos.x - t.px, dy = vecPos.y - t.py, dz = vecPos.z - t.pz;
+								if (t.hasPos && (dx * dx + dy * dy + dz * dz) < 0.0225f)
+								{
+									vecPos.x = t.px; vecPos.y = t.py; vecPos.z = t.pz; // jitter kecil diabaikan
+								}
+								else
+								{
+									t.hasPos = true; t.px = vecPos.x; t.py = vecPos.y; t.pz = vecPos.z;
+								}
+							}""", 'deadband tag')
+s = patch(s, r'pRemotePlayer->m_fReportedArmour,',
+          'AcroStableArmour(playerId, pRemotePlayer->m_fReportedHealth, pRemotePlayer->m_fReportedArmour),', 'armor stabil')
+wr(p, s)
+print('OK  v4.30: nametag stabil')
