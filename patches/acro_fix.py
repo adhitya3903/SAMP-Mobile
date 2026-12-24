@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.28'
+VERSI = 'v4.29'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -3719,108 +3719,6 @@ print('OK  v4.25: SAMP.ipl dilewati dari cache collision')
 
 
 # ============================================================================================
-# BAGIAN 51 (v4.26): objek SAMP.ipl (parkiran/basement BeachSide) tembus karena collision (slot COL "AllSAMPCOLs")
-#  belum termuat untuk entity IPL. Setelah masuk server: pastikan slot COL dimuat & dipertahankan, lalu
-#  daftarkan ulang entity ke dunia. Semua langkah dicatat di log ("SAMPIPL ...") untuk diagnosa.
-# ============================================================================================
-p = S + '/game/hooks.cpp'
-s = rd(p)
-s = patch(s, r'void \(\*CColAccel__cacheIPLSection\)\(void\*\*, int\);',
-r"""void* g_acroSampEnt[64];
-int g_acroSampMdl[64];
-int g_acroSampEntN = 0;
-void (*CColAccel__cacheIPLSection)(void**, int);""", 'global entity SAMP.ipl')
-s = patch(s, r'if \(g_acroLoadingSampIpl\) return;',
-r"""if (g_acroLoadingSampIpl)
-	{
-		g_acroSampEntN = (count > 64) ? 64 : count;
-		if (g_acroSampEntN < 0) g_acroSampEntN = 0;
-		for (int i = 0; i < g_acroSampEntN; i++)
-		{
-			g_acroSampEnt[i] = entities[i];
-			g_acroSampMdl[i] = entities[i] ? (int)((CEntityGTA*)entities[i])->m_nModelIndex : -1;
-		}
-		return;
-	}""", 'simpan entity SAMP.ipl')
-s = patch(s, r'void \(\*MainMenuScreen__OnExit\)\(\);',
-r"""#include <time.h>
-void AcroSampIplTick()
-{
-	if (g_acroSampEntN <= 0 || !pNetGame) return;
-	static double s_last = 0.0;
-	static int s_runs = 0;
-	static int s_slot = -2;
-	static bool s_ref = false;
-	static bool s_done = false;
-	if (s_done || s_runs >= 40) return;
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	double now = ts.tv_sec + ts.tv_nsec * 1e-9;
-	if (now - s_last < (s_runs < 6 ? 3.0 : 10.0)) return;
-	s_last = now;
-	s_runs++;
-	extern void FLog(const char* fmt, ...);
-	if (s_slot == -2)
-	{
-		s_slot = CHook::CallFunction<int>("_ZN9CColStore11FindColSlotEPKc", (const char*)"AllSAMPCOLs");
-		FLog("SAMPIPL: slot COL AllSAMPCOLs = %d, entity = %d", s_slot, g_acroSampEntN);
-	}
-	if (s_slot >= 0 && s_runs <= 3)
-	{
-		float* bb = CHook::CallFunction<float*>("_ZN9CColStore14GetBoundingBoxEi", s_slot);
-		if (bb) FLog("SAMPIPL: bounds slot %.1f %.1f %.1f %.1f", bb[0], bb[1], bb[2], bb[3]);
-	}
-	int nNull = 0, nOk = 0;
-	CEntityGTA* first = nullptr;
-	for (int i = 0; i < g_acroSampEntN; i++)
-	{
-		CEntityGTA* e = (CEntityGTA*)g_acroSampEnt[i];
-		if (!e || (int)e->m_nModelIndex != g_acroSampMdl[i]) continue;
-		CBaseModelInfo* mi = CModelInfo::GetModelInfo(e->m_nModelIndex);
-		void* col = mi ? (void*)mi->GetColModel() : nullptr;
-		if (!first) first = e;
-		if (col) nOk++; else nNull++;
-		if (s_runs <= 6) FLog("SAMPIPL[%d] model=%d col=%p usesCol=%d", i, (int)e->m_nModelIndex, col, (int)e->m_bUsesCollision);
-	}
-	if (!first) return;
-	if (nNull > 0)
-	{
-		if (s_slot < 0) return;
-		if (!s_ref) { CHook::CallFunction<void>("_ZN9CColStore6AddRefEi", s_slot); s_ref = true; }
-		CStreaming::RequestModel(RESOURCE_ID_COL + s_slot, STREAMING_KEEP_IN_MEMORY);
-		CStreaming::LoadAllRequestedModels(false);
-		FLog("SAMPIPL: collision diminta (tanpa col=%d)", nNull);
-		return;
-	}
-	for (int i = 0; i < g_acroSampEntN; i++)
-	{
-		CEntityGTA* e = (CEntityGTA*)g_acroSampEnt[i];
-		if (!e || (int)e->m_nModelIndex != g_acroSampMdl[i]) continue;
-		CWorld::Remove(e);
-		CWorld::Add(e);
-	}
-	FLog("SAMPIPL: collision ada (%d), entity didaftarkan ulang", nOk);
-	s_done = true;
-}
-
-void (*MainMenuScreen__OnExit)();""", 'tick SAMP.ipl')
-wr(p, s)
-
-p = S + '/game/game.cpp'
-s = rd(p)
-s = patch(s, r'void CGame::Process\(\) \{',
-r"""void AcroSampIplTick();
-void CGame::Process() {""", 'deklarasi tick')
-s = patch(s, r'ProcessMainThreadTasks\(\);\s*uint32_t CurrentTimeInCycles;',
-r"""AcroSampIplTick();
-    ProcessMainThreadTasks();
-
-    uint32_t CurrentTimeInCycles;""", 'panggil tick')
-wr(p, s)
-print('OK  v4.26: collision objek SAMP.ipl (muat slot COL + daftar ulang entity)')
-
-
-# ============================================================================================
 # BAGIAN 52 (v4.27): crash acak saat loading gta.dat di CColAccel::cacheIPLSection (fault 0x28).
 #  Penyebab: file cache collision CINFO.BIN bisa basi/rusak (IDE/IPL berubah, game ditutup paksa saat menulis),
 #  lalu dibaca ulang -> indeks entity di luar batas. Perbaikan: file cache lama tidak pernah dibaca;
@@ -3850,113 +3748,736 @@ print('OK  v4.27: cache CINFO.BIN tidak dibaca (anti crash acak loading)')
 
 
 # ============================================================================================
-# BAGIAN 53 (v4.28): objek bawaan SA-MP PC dipasang client sendiri sebagai objek biasa (collision pasti jalan):
-#  - gedung bawaan model 6391 (BeachSide) disembunyikan, diganti objek 19596 (LSBeachSide, pintu terbuka)
-#  - interior 19597 dan parkiran basement 19800 (isi SAMP.ipl PC)
-#  Dibuat saat pemain dekat (<350 m), dihapus saat jauh (>600 m) atau diskonek. Butuh baris 19596 di SAMP.ide aktif.
+# BAGIAN 54 (v4.29): /rcon login <sandi> dan /rcon <perintah> seperti client PC.
+#  Client PC mengirim RCON lewat paket query UDP opcode 'x' (bukan chat), jadi sebelumnya server menjawab
+#  "SERVER: Unknown command.". Sekarang /rcon dicegat di chat dan dikirim lewat UDP ke host:port server,
+#  balasan server (satu baris per paket) ditampilkan di chat. Semua langkah dicatat ke samp_log ("RCON: ...").
 # ============================================================================================
-p = S + '/game/hooks.cpp'
+p = S + '/gui/samp_widgets/chat.cpp'
 s = rd(p)
-s = patch(s, r'void \(\*MainMenuScreen__OnExit\)\(\);',
-r"""#include "object.h"
-static CObject* g_acroDefObj[3] = {nullptr, nullptr, nullptr};
-static bool g_acroDefTried[3] = {false, false, false};
-static bool g_acroDefHaveShell = false;
-static float g_acroShellPos[3] = {0, 0, 0};
-static bool g_acroDefRemoved = false;
-void AcroDefaultObjectsTick()
+s = patch(s, r'if \(low == "/q" \|\| low == "/quit"\)',
+r"""if (low.size() >= 5 && low.compare(0, 5, "/rcon") == 0 && (low.size() == 5 || low[5] == ' '))
+			{
+				extern void AcroRconHandle(const std::string& line);
+				AcroRconHandle(input);
+				return;
+			}
+			if (low == "/q" || low == "/quit")""", 'chat /rcon')
+wr(p, s)
+
+p = S + '/net/netgame.cpp'
+s = rd(p)
+s += r'''
+
+// ===================================================================== ACRO v4.29: RCON (query UDP opcode 'x')
+#include <sys/socket.h>
+#include <netdb.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <unistd.h>
+#include <errno.h>
+#include <thread>
+#include <atomic>
+#include <vector>
+
+static std::atomic<bool> g_acroRconLogged(false);
+static std::string g_acroRconPass;
+static std::mutex g_acroRconMtx;
+
+static void AcroRconChat(const std::string& txt, uint32_t rgba)
 {
-	extern void FLog(const char* fmt, ...);
-	static double s_last = 0.0;
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	double now = ts.tv_sec + ts.tv_nsec * 1e-9;
-	if (now - s_last < 1.0) return;
-	s_last = now;
+	std::string t = txt;
+	CGame::PostToMainThread([t, rgba]() {
+		if (pUI && pUI->chat()) pUI->chat()->addClientMessage(t, UI::fixcolor(rgba));
+	});
+}
 
-	if (!pNetGame)
+static void AcroRconWorker(std::string host, int port, std::string pass, std::string cmd, bool isLogin)
+{
+	FLog("RCON: kirim %s ke %s:%d (panjang sandi %d, panjang perintah %d)",
+		isLogin ? "LOGIN" : "perintah", host.c_str(), port, (int)pass.size(), (int)cmd.size());
+
+	struct addrinfo hints;
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_DGRAM;
+	struct addrinfo* res = nullptr;
+	char portStr[16];
+	snprintf(portStr, sizeof(portStr), "%d", port);
+	if (getaddrinfo(host.c_str(), portStr, &hints, &res) != 0 || !res)
 	{
-		for (int i = 0; i < 3; i++)
-		{
-			if (g_acroDefObj[i] && g_acroDefObj[i]->m_pEntity) delete g_acroDefObj[i];
-			g_acroDefObj[i] = nullptr;
-			g_acroDefTried[i] = false;
-		}
+		FLog("RCON: gagal resolve host %s", host.c_str());
+		AcroRconChat("{FF6347}RCON: alamat server tidak bisa diresolve.", 0xFF6347FF);
 		return;
 	}
-	CPedGTA* pPlayer = GamePool_FindPlayerPed();
-	if (!pPlayer) return;
-	const CVector& pp = ((CEntityGTA*)pPlayer)->GetPosition();
-	float dx = pp.x - 280.297f, dy = pp.y + 1606.2f;
-	float d2 = dx * dx + dy * dy;
+	struct sockaddr_in sa;
+	memcpy(&sa, res->ai_addr, sizeof(sa));
+	freeaddrinfo(res);
 
-	if (!g_acroDefHaveShell && d2 < 600.0f * 600.0f)
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0)
 	{
-		for (int i = 0; i < GetBuildingPool()->m_nSize; i++)
-		{
-			CEntityGTA* e = GetBuildingPool()->GetAt(i);
-			if (!e || e->m_nModelIndex != 6391) continue;
-			const CVector& ep = e->GetPosition();
-			float ex = ep.x - 280.297f, ey = ep.y + 1606.2f;
-			if (ex * ex + ey * ey > 300.0f * 300.0f || ep.z < -500.0f) continue;
-			g_acroShellPos[0] = ep.x; g_acroShellPos[1] = ep.y; g_acroShellPos[2] = ep.z;
-			g_acroDefHaveShell = true;
-			FLog("DEFOBJ: gedung 6391 ketemu di %.2f %.2f %.2f heading=%.2f", ep.x, ep.y, ep.z, e->GetHeading());
-			break;
-		}
-	}
-	if (g_acroDefHaveShell && !g_acroDefRemoved)
-	{
-		RwV3d rv;
-		rv.x = g_acroShellPos[0]; rv.y = g_acroShellPos[1]; rv.z = g_acroShellPos[2];
-		RemoveBuilding(6391, rv, 40.0f);
-		RemoveBuilding(6391, rv, 40.0f);
-		g_acroDefRemoved = true;
-		FLog("DEFOBJ: gedung bawaan 6391 disembunyikan");
-	}
-
-	if (d2 > 600.0f * 600.0f)
-	{
-		for (int i = 0; i < 3; i++)
-		{
-			if (g_acroDefObj[i] && g_acroDefObj[i]->m_pEntity) delete g_acroDefObj[i];
-			g_acroDefObj[i] = nullptr;
-			g_acroDefTried[i] = false;
-		}
+		FLog("RCON: socket gagal errno=%d", errno);
+		AcroRconChat("RCON: socket gagal dibuat.", 0xFF6347FF);
 		return;
 	}
-	if (d2 > 350.0f * 350.0f) return;
 
-	static const int kModel[3] = {19596, 19597, 19800};
-	for (int i = 0; i < 3; i++)
+	std::vector<uint8_t> pk;
+	pk.push_back('S'); pk.push_back('A'); pk.push_back('M'); pk.push_back('P');
+	const uint8_t* ip = (const uint8_t*)&sa.sin_addr.s_addr;
+	for (int i = 0; i < 4; i++) pk.push_back(ip[i]);
+	pk.push_back((uint8_t)(port & 0xFF));
+	pk.push_back((uint8_t)((port >> 8) & 0xFF));
+	pk.push_back('x');
+	pk.push_back((uint8_t)(pass.size() & 0xFF)); pk.push_back((uint8_t)((pass.size() >> 8) & 0xFF));
+	pk.insert(pk.end(), pass.begin(), pass.end());
+	pk.push_back((uint8_t)(cmd.size() & 0xFF)); pk.push_back((uint8_t)((cmd.size() >> 8) & 0xFF));
+	pk.insert(pk.end(), cmd.begin(), cmd.end());
+
+	ssize_t sent = sendto(fd, pk.data(), pk.size(), 0, (struct sockaddr*)&sa, sizeof(sa));
+	FLog("RCON: paket terkirim %d/%d byte", (int)sent, (int)pk.size());
+
+	int lines = 0;
+	bool invalid = false;
+	int timeout = 3000;
+	for (int round = 0; round < 64; round++)
 	{
-		if (g_acroDefObj[i] || g_acroDefTried[i]) continue;
-		if (i == 0 && !g_acroDefHaveShell) continue;
-		g_acroDefTried[i] = true;
-		if (!CModelInfo::GetModelInfo(kModel[i]))
+		struct pollfd pfd;
+		pfd.fd = fd;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		int pr = poll(&pfd, 1, timeout);
+		if (pr <= 0) break;
+		uint8_t buf[2048];
+		ssize_t n = recvfrom(fd, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
+		if (n < 11) break;
+		if (!(buf[0] == 'S' && buf[1] == 'A' && buf[2] == 'M' && buf[3] == 'P' && buf[10] == 'x'))
 		{
-			FLog("DEFOBJ: model %d tidak ada di SAMP.ide (dilewati)", kModel[i]);
+			FLog("RCON: paket balasan bukan 'x' (opcode %d, %d byte), dilewati", (int)buf[10], (int)n);
 			continue;
 		}
-		CVector pos, rot(0.0f, 0.0f, 0.0f);
-		if (i == 0) pos = CVector(g_acroShellPos[0], g_acroShellPos[1], g_acroShellPos[2]);
-		else if (i == 1) pos = CVector(280.29688f, -1606.20313f, 72.39844f);
-		else pos = CVector(280.297f, -1606.2f, 22.3984f);
-		CObject* o = new CObject(kModel[i], pos, rot, 299.0f, 0);
-		if (o->m_pEntity) { g_acroDefObj[i] = o; FLog("DEFOBJ: objek %d dibuat", kModel[i]); }
-		else FLog("DEFOBJ: objek %d gagal dibuat", kModel[i]);
+		timeout = 1200;
+		if (n < 15) continue;
+		uint32_t len = buf[11] | (buf[12] << 8) | (buf[13] << 16) | ((uint32_t)buf[14] << 24);
+		if (len > (uint32_t)(n - 15)) len = (uint32_t)(n - 15);
+		std::string text((const char*)buf + 15, len);
+		FLog("RCON: balasan [%s]", text.c_str());
+		if (text.find("Invalid RCON password") != std::string::npos) invalid = true;
+		size_t a = 0;
+		while (a <= text.size())
+		{
+			size_t b = text.find_first_of("\r\n", a);
+			if (b == std::string::npos) b = text.size();
+			std::string ln = text.substr(a, b - a);
+			if (!ln.empty())
+			{
+				lines++;
+				AcroRconChat(Encoding::cp2utf(ln.c_str()), invalid ? 0xFF6347FF : 0xFFFFFFFF);
+			}
+			a = b + 1;
+		}
+	}
+	close(fd);
+
+	if (invalid)
+	{
+		g_acroRconLogged = false;
+		FLog("RCON: sandi ditolak server");
+		return;
+	}
+	if (isLogin)
+	{
+		std::lock_guard<std::mutex> lk(g_acroRconMtx);
+		g_acroRconPass = pass;
+		g_acroRconLogged = true;
+		FLog("RCON: login diterima (%d baris balasan)", lines);
+		AcroRconChat("{33CC55}RCON: login berhasil. Pakai /rcon <perintah>, contoh: /rcon players", 0x33CC55FF);
+	}
+	else if (lines == 0)
+	{
+		AcroRconChat("RCON: perintah terkirim (server tidak mengirim balasan).", 0xAAAAAAFF);
 	}
 }
 
-void (*MainMenuScreen__OnExit)();""", 'objek bawaan SA-MP')
+void AcroRconHandle(const std::string& line)
+{
+	// line = teks asli, diawali "/rcon"
+	std::string rest = line.size() > 5 ? line.substr(5) : "";
+	size_t a = rest.find_first_not_of(" \t");
+	rest = (a == std::string::npos) ? "" : rest.substr(a);
+	while (!rest.empty() && (rest.back() == ' ' || rest.back() == '\r' || rest.back() == '\n')) rest.pop_back();
+
+	if (!pNetGame)
+	{
+		FLog("RCON: belum terhubung ke server");
+		return;
+	}
+	std::string host = pNetGame->m_szHostOrIp;
+	int port = pNetGame->m_iPort;
+
+	bool isLogin = false;
+	std::string low = rest;
+	for (size_t i = 0; i < low.size(); i++) low[i] = (char)tolower((unsigned char)low[i]);
+
+	if (rest.empty())
+	{
+		AcroRconChat("{FFD400}RCON: /rcon login <sandi>  lalu  /rcon <perintah>", 0xFFD400FF);
+		return;
+	}
+	std::string pass, cmd;
+	if (low == "login" || low.compare(0, 6, "login ") == 0)
+	{
+		std::string pw = rest.size() > 5 ? rest.substr(5) : "";
+		size_t b = pw.find_first_not_of(" \t");
+		pw = (b == std::string::npos) ? "" : pw.substr(b);
+		if (pw.empty())
+		{
+			AcroRconChat("{FFD400}RCON: pakai /rcon login <sandi>", 0xFFD400FF);
+			return;
+		}
+		isLogin = true;
+		pass = pw;
+		cmd = "echo RCON login dari client Android";
+	}
+	else
+	{
+		if (!g_acroRconLogged)
+		{
+			AcroRconChat("{FF6347}RCON: belum login. Pakai /rcon login <sandi> dulu.", 0xFF6347FF);
+			return;
+		}
+		{
+			std::lock_guard<std::mutex> lk(g_acroRconMtx);
+			pass = g_acroRconPass;
+		}
+		cmd = rest;
+	}
+	std::thread(AcroRconWorker, host, port, pass, cmd, isLogin).detach();
+}
+'''
+wr(p, s)
+print('OK  v4.29: /rcon login dan /rcon <perintah>')
+
+
+# ============================================================================================
+# BAGIAN 55 (v4.29): font utama UI dibaca dari <files>/fonts/ (cadangan: <files>/SAMP/fonts/, lalu font sistem).
+#  Sebelumnya hanya SAMP/fonts/arial_bold.ttf yang dibaca; bila folder itu dihapus ImGui mendapat font kosong -> crash.
+#  (Font simbol webdings/wingdings sudah lama dibaca dari kedua folder.)
+# ============================================================================================
+p = S + '/main.cpp'
+s = rd(p)
+s = patch(s, r'std::string font_path = string_format\("%sSAMP/fonts/%s", g_pszStorage, FONT_NAME\);',
+r"""std::string font_path = string_format("%sfonts/%s", g_pszStorage, FONT_NAME);
+	if (access(font_path.c_str(), R_OK) != 0)
+	{
+		std::string alt = string_format("%sSAMP/fonts/%s", g_pszStorage, FONT_NAME);
+		FLog("Font UI: %s tidak ada, coba %s", font_path.c_str(), alt.c_str());
+		if (access(alt.c_str(), R_OK) == 0) font_path = alt;
+		else
+		{
+			const char* sys[] = { "/system/fonts/Roboto-Bold.ttf", "/system/fonts/Roboto-Regular.ttf", "/system/fonts/DroidSans-Bold.ttf", "/system/fonts/DroidSans.ttf" };
+			for (int i = 0; i < 4; i++)
+				if (access(sys[i], R_OK) == 0) { font_path = sys[i]; FLog("Font UI: pakai font sistem %s", sys[i]); break; }
+		}
+	}
+	FLog("Font UI dipakai: %s", font_path.c_str());""", 'font utama dari files/fonts')
+if '#include <unistd.h>' not in s:
+    s = '#include <unistd.h>\n' + s
+wr(p, s)
+print('OK  v4.29: font UI dari files/fonts (cadangan SAMP/fonts / font sistem)')
+
+
+# ============================================================================================
+# BAGIAN 56 (v4.29): Launcher - dialog "Tambah server" baru (tanpa isian nama; nama terbaca otomatis lewat query),
+#  nama server lama yang masih berupa alamat ikut terisi otomatis, dan tombol "Salin" alamat tiap server.
+# ============================================================================================
+p = M + '/java/com/samp/mobile/launcher/AcropolizeLauncherActivity.java'
+with open(p, encoding='utf-8', newline='') as f:
+    s = f.read()
+
+# (a) query: ambil nama server dari balasan 'i' dan isi otomatis bila nama masih berupa alamat
+s = patch(s, r'long ping = -1;(\s+)DatagramSocket sock = null;',
+          'long ping = -1;\n                String hn = null;\n                DatagramSocket sock = null;', 'launcher hn var')
+s = patch(s, r'(mx = \(buf\[14\] & 0xFF\) \| \(\(buf\[15\] & 0xFF\) << 8\);)',
+r"""mx = (buf[14] & 0xFF) | ((buf[15] & 0xFF) << 8);
+                            int o = 16;
+                            if (resp.getLength() >= o + 4) {
+                                int hl = (buf[o] & 0xFF) | ((buf[o + 1] & 0xFF) << 8) | ((buf[o + 2] & 0xFF) << 16);
+                                o += 4;
+                                if (hl > 0 && hl <= 255 && o + hl <= resp.getLength()) {
+                                    hn = new String(buf, o, hl, "windows-1252").trim();
+                                }
+                            }""", 'launcher parse nama')
+s = patch(s, r's\.ping = ping;(\s+)s\.checking = false;',
+r"""s.ping = ping;
+                boolean nameChanged = false;
+                if (ok && hn != null && hn.length() > 0
+                        && (s.name.length() == 0 || s.name.equals(s.host + ":" + s.port))) {
+                    s.name = hn;
+                    nameChanged = true;
+                }
+                final boolean saveNow = nameChanged;
+                s.checking = false;""", 'launcher nama otomatis')
+s = patch(s, r'if \(isFinishing\(\)\) return;(\s+)refreshServers\(\);',
+          'if (isFinishing()) return;\n                        if (saveNow) saveState();\n                        refreshServers();', 'launcher simpan nama')
+
+# (b) tombol Salin pada tiap baris server
+s = patch(s, r'TextView del = text\("Hapus", 11, DANGER, true\);',
+r"""final String copyAddr = s.host + ":" + s.port;
+            TextView copy = text("Salin", 11, ACCENT, true);
+            copy.setPadding(dp(10), dp(6), dp(6), dp(6));
+            copy.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    copyToClipboard(copyAddr);
+                }
+            });
+            TextView del = text("Hapus", 11, DANGER, true);""", 'launcher salin')
+s = patch(s, r'row\.addView\(del\);', 'row.addView(copy);\n            row.addView(del);', 'launcher add salin')
+
+# (c) dialog tambah server baru
+new_dialog = r'''    private void copyToClipboard(String s) {
+        try {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("server", s));
+            Toast.makeText(this, "Alamat disalin: " + s, Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            toast("Gagal menyalin alamat");
+        }
+    }
+
+    private EditText styledField(String hint, boolean password) {
+        EditText e = dialogField(hint);
+        e.setTextColor(TEXT);
+        e.setHintTextColor(MUTED);
+        e.setTextSize(14);
+        e.setBackground(box(FIELD, STROKE, 8));
+        e.setPadding(dp(12), dp(10), dp(12), dp(10));
+        if (password) e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        return e;
+    }
+
+    // query 'i' sekali jalan (dipakai pratinjau di dialog tambah server): {nama, pemain, maks, ping} atau null
+    private String[] probeServerInfo(String host, int port) {
+        DatagramSocket sock = null;
+        try {
+            InetAddress addr = InetAddress.getByName(host);
+            byte[] ip = addr.getAddress();
+            if (ip.length != 4) return null;
+            byte[] req = new byte[11];
+            req[0] = 'S'; req[1] = 'A'; req[2] = 'M'; req[3] = 'P';
+            req[4] = ip[0]; req[5] = ip[1]; req[6] = ip[2]; req[7] = ip[3];
+            req[8] = (byte) (port & 0xFF);
+            req[9] = (byte) ((port >> 8) & 0xFF);
+            req[10] = 'i';
+            sock = new DatagramSocket();
+            sock.setSoTimeout(2500);
+            long t0 = System.currentTimeMillis();
+            sock.send(new DatagramPacket(req, req.length, addr, port));
+            byte[] buf = new byte[512];
+            DatagramPacket resp = new DatagramPacket(buf, buf.length);
+            sock.receive(resp);
+            long ping = System.currentTimeMillis() - t0;
+            if (resp.getLength() < 20 || buf[0] != 'S' || buf[1] != 'A' || buf[2] != 'M' || buf[3] != 'P' || buf[10] != 'i') return null;
+            int pl = (buf[12] & 0xFF) | ((buf[13] & 0xFF) << 8);
+            int mx = (buf[14] & 0xFF) | ((buf[15] & 0xFF) << 8);
+            int o = 16;
+            int hl = (buf[o] & 0xFF) | ((buf[o + 1] & 0xFF) << 8) | ((buf[o + 2] & 0xFF) << 16);
+            o += 4;
+            String name = "";
+            if (hl > 0 && hl <= 255 && o + hl <= resp.getLength()) name = new String(buf, o, hl, "windows-1252").trim();
+            return new String[] { name, String.valueOf(pl), String.valueOf(mx), String.valueOf(ping) };
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (sock != null) sock.close();
+        }
+    }
+
+    private void showAddServerDialog() {
+        final android.app.Dialog dlg = new android.app.Dialog(this);
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(18), dp(16), dp(18), dp(14));
+        card.setBackground(box(PANEL, ACCENT, 12));
+
+        card.addView(text("Tambah server", 18, ACCENT, true));
+        TextView sub = text("Tempel alamat server (IP:port). Nama server terbaca otomatis, seperti daftar SA-MP di PC.", 12, MUTED, false);
+        sub.setPadding(0, dp(4), 0, dp(12));
+        card.addView(sub);
+
+        LinearLayout addrRow = new LinearLayout(this);
+        addrRow.setOrientation(LinearLayout.HORIZONTAL);
+        addrRow.setGravity(Gravity.CENTER_VERTICAL);
+        final EditText etAddr = styledField("123.45.67.89:7777", false);
+        addrRow.addView(etAddr, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT));
+        ((LinearLayout.LayoutParams) etAddr.getLayoutParams()).weight = 1f;
+        TextView paste = text("Tempel", 12, ACCENT, true);
+        paste.setPadding(dp(12), dp(10), dp(12), dp(10));
+        paste.setBackground(box(FIELD, ACCENT, 8));
+        LinearLayout.LayoutParams pl = lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pl.leftMargin = dp(8);
+        addrRow.addView(paste, pl);
+        card.addView(addrRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        final TextView tvName = text("", 15, TEXT, true);
+        final TextView tvInfo = text("Masukkan alamat server...", 12, MUTED, false);
+        LinearLayout result = new LinearLayout(this);
+        result.setOrientation(LinearLayout.VERTICAL);
+        result.setPadding(dp(12), dp(10), dp(12), dp(10));
+        result.setBackground(box(FIELD, STROKE, 8));
+        result.addView(tvName);
+        result.addView(tvInfo);
+        LinearLayout.LayoutParams rl = lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rl.topMargin = dp(10);
+        card.addView(result, rl);
+
+        final EditText etPass = styledField("Kata sandi server (kosongkan bila tidak ada)", true);
+        LinearLayout.LayoutParams ql = lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ql.topMargin = dp(10);
+        card.addView(etPass, ql);
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        btns.setGravity(Gravity.END);
+        TextView cancel = text("Batal", 14, MUTED, true);
+        cancel.setPadding(dp(16), dp(10), dp(16), dp(10));
+        final TextView add = text("Tambah", 14, Color.rgb(20, 16, 0), true);
+        add.setPadding(dp(20), dp(10), dp(20), dp(10));
+        add.setBackground(box(ACCENT, 0, 8));
+        btns.addView(cancel);
+        btns.addView(add);
+        LinearLayout.LayoutParams bl = lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bl.topMargin = dp(14);
+        card.addView(btns, bl);
+
+        ScrollView sv = new ScrollView(this);
+        sv.addView(card);
+        dlg.setContentView(sv);
+
+        final String[] detected = new String[] { null };
+        final android.os.Handler hd = new android.os.Handler(android.os.Looper.getMainLooper());
+        final Runnable[] pending = new Runnable[] { null };
+
+        etAddr.addTextChangedListener(new android.text.TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence c, int a, int b, int d) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence c, int a, int b, int d) {
+            }
+
+            @Override
+            public void afterTextChanged(android.text.Editable e) {
+                if (pending[0] != null) hd.removeCallbacks(pending[0]);
+                detected[0] = null;
+                tvName.setText("");
+                final String addrNow = e.toString().trim();
+                final Server t = parseServer("", addrNow, "");
+                if (addrNow.length() == 0) {
+                    tvInfo.setTextColor(MUTED);
+                    tvInfo.setText("Masukkan alamat server...");
+                    return;
+                }
+                if (t == null) {
+                    tvInfo.setTextColor(MUTED);
+                    tvInfo.setText("Alamat belum lengkap. Contoh: 123.45.67.89:7777");
+                    return;
+                }
+                tvInfo.setTextColor(MUTED);
+                tvInfo.setText("Mencari server...");
+                pending[0] = new Runnable() {
+                    @Override
+                    public void run() {
+                        new Thread(new Runnable() {
+                            @Override
+                            public void run() {
+                                final String[] r = probeServerInfo(t.host, t.port);
+                                runOnUiThread(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        if (isFinishing() || !etAddr.getText().toString().trim().equals(addrNow)) return;
+                                        if (r == null) {
+                                            tvName.setText(addrNow);
+                                            tvInfo.setTextColor(DANGER);
+                                            tvInfo.setText("Tidak merespons (query). Server tetap bisa ditambahkan.");
+                                        } else {
+                                            detected[0] = r[0].length() > 0 ? r[0] : null;
+                                            tvName.setText(r[0].length() > 0 ? r[0] : addrNow);
+                                            tvInfo.setTextColor(OK);
+                                            tvInfo.setText("Online  |  " + r[1] + "/" + r[2] + " pemain  |  " + r[3] + " ms");
+                                        }
+                                    }
+                                });
+                            }
+                        }).start();
+                    }
+                };
+                hd.postDelayed(pending[0], 500);
+            }
+        });
+
+        paste.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+                    if (cm != null && cm.hasPrimaryClip() && cm.getPrimaryClip().getItemCount() > 0) {
+                        CharSequence cs = cm.getPrimaryClip().getItemAt(0).coerceToText(AcropolizeLauncherActivity.this);
+                        if (cs != null) {
+                            etAddr.setText(cs.toString().trim());
+                            etAddr.setSelection(etAddr.getText().length());
+                        }
+                    } else {
+                        toast("Clipboard kosong");
+                    }
+                } catch (Exception e) {
+                    toast("Gagal membaca clipboard");
+                }
+            }
+        });
+        cancel.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dlg.dismiss();
+            }
+        });
+        add.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Server s = parseServer(detected[0] != null ? detected[0] : "",
+                        etAddr.getText().toString(),
+                        etPass.getText().toString());
+                if (s == null) {
+                    toast("Alamat tidak valid. Contoh: 123.45.67.89:7777 (port 1-65535)");
+                    return;
+                }
+                servers.add(s);
+                selected = servers.size() - 1;
+                saveState();
+                refreshServers();
+                refreshLeftStatus();
+                queryServer(s);
+                dlg.dismiss();
+            }
+        });
+
+        dlg.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        dlg.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                | android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        dlg.show();
+        int w = (int) (getResources().getDisplayMetrics().widthPixels * 0.92f);
+        if (w > dp(520)) w = dp(520);
+        dlg.getWindow().setLayout(w, ViewGroup.LayoutParams.WRAP_CONTENT);
+    }
+
+    private void confirmDelete'''
+a = s.index('    private void showAddServerDialog() {')
+b = s.index('    private void confirmDelete', a)
+s = s[:a] + new_dialog + s[b + len('    private void confirmDelete'):]
+with open(p, 'w', encoding='utf-8', newline='') as f:
+    f.write(s)
+print('OK  v4.29: launcher - dialog tambah server baru, nama otomatis, tombol Salin')
+
+
+# ============================================================================================
+# BAGIAN 57 (v4.29): sinkron animasi - kirim ke server & stop dengan tombol.
+#  Sebab desync: client Android SELALU mengirim animasi = 0 pada sync on-foot, jadi PC melihat pemain Android
+#  "tanpa animasi" (/handsup, jongkok, dll terhapus). Sekarang animasi yang dipasang server (ApplyAnimation) dicatat,
+#  dikirim memakai format SA-MP (id + flag loop/lock/freeze), dan dihentikan bila animasi selesai / server menghapus /
+#  pemain menekan tombol Sprint (Space) atau Jump. Tiap perubahan dicatat di log ("ANIM: ...").
+# ============================================================================================
+p = S + '/game/playerped.cpp'
+s = rd(p)
+s = patch(s, r'(if\(!strcasecmp\(szAnimLib,"SAMP"\)\) return;)',
+r"""if(!strcasecmp(szAnimLib,"SAMP")) return;
+	{
+		extern void AcroAnimTrack(CPlayerPed* ped, const char* lib, const char* name, int loop, int lockx, int locky, int freeze, int time);
+		AcroAnimTrack(this, szAnimLib, szAnimName, opt1, opt2, opt3, opt4, iTime);
+	}""", 'anim track di ApplyAnimation')
 wr(p, s)
 
-p = S + '/game/game.cpp'
+p = S + '/net/localplayer.cpp'
 s = rd(p)
-s = patch(s, r'void AcroSampIplTick\(\);', r"""void AcroSampIplTick();
-void AcroDefaultObjectsTick();""", 'deklarasi tick objek')
-s = patch(s, r'AcroSampIplTick\(\);\s*ProcessMainThreadTasks\(\);', r"""AcroSampIplTick();
-    AcroDefaultObjectsTick();
-    ProcessMainThreadTasks();""", 'panggil tick objek')
+s = patch(s, r'ofSync\.dwAnimation = 0;',
+r"""{
+		extern uint32_t AcroAnimOnFootValue(CPlayerPed* ped, uint16_t wKeys, uint8_t specialAction);
+		ofSync.dwAnimation = AcroAnimOnFootValue(m_pPlayerPed, wKeys, ofSync.byteSpecialAction);
+	}""", 'anim onfoot sync')
+s += r'''
+
+// ===================================================================== ACRO v4.29: pelacakan animasi pemain lokal
+struct AcroAnimState
+{
+	bool active;
+	int idx;           // indeks tabel anim (0-based); id sync = idx + 1
+	bool loop, lockx, locky, freeze;
+	int timeMs;
+	uint32_t startTick;
+	char lib[48];
+	char name[48];
+};
+static AcroAnimState g_acroAnim = { false, -1, false, false, false, false, 0, 0, "", "" };
+static int g_acroLastSpecial = -1;
+
+void AcroAnimTrack(CPlayerPed* ped, const char* lib, const char* name, int loop, int lockx, int locky, int freeze, int time)
+{
+	if (!ped || !pNetGame || !pNetGame->GetPlayerPool() || !pNetGame->GetPlayerPool()->GetLocalPlayer()) return;
+	if (pNetGame->GetPlayerPool()->GetLocalPlayer()->GetPlayerPed() != ped) return;
+
+	char key[100];
+	snprintf(key, sizeof(key), "%s:%s", lib, name);
+	int idx = GetAnimIdxByName(key);
+	if (idx < 0)
+	{
+		FLog("ANIM: %s tidak ada di tabel animasi -> tidak disinkronkan ke pemain lain", key);
+		g_acroAnim.active = false;
+		return;
+	}
+	g_acroAnim.active = true;
+	g_acroAnim.idx = idx;
+	g_acroAnim.loop = loop != 0;
+	g_acroAnim.lockx = lockx != 0;
+	g_acroAnim.locky = locky != 0;
+	g_acroAnim.freeze = freeze != 0;
+	g_acroAnim.timeMs = time;
+	g_acroAnim.startTick = GetTickCount();
+	strncpy(g_acroAnim.lib, lib, sizeof(g_acroAnim.lib) - 1);
+	strncpy(g_acroAnim.name, name, sizeof(g_acroAnim.name) - 1);
+	FLog("ANIM: mulai %s (id %d) loop=%d lockX=%d lockY=%d freeze=%d time=%d", key, idx + 1, loop, lockx, locky, freeze, time);
+}
+
+uint32_t AcroAnimOnFootValue(CPlayerPed* ped, uint16_t wKeys, uint8_t specialAction)
+{
+	if ((int)specialAction != g_acroLastSpecial)
+	{
+		FLog("ANIM: special action berubah %d -> %d", g_acroLastSpecial, (int)specialAction);
+		g_acroLastSpecial = (int)specialAction;
+	}
+
+	// format "tidak ada animasi" milik SA-MP: bit31 = 1
+	const uint32_t NONE = 0x80000000u | (4u << 16) | 1189u;
+	if (!ped || !g_acroAnim.active) return NONE;
+
+	uint32_t now = GetTickCount();
+	uint32_t age = now - g_acroAnim.startTick;
+
+	// tombol Sprint (Space) / Jump menghentikan animasi, seperti di PC
+	if (age > 500 && (wKeys & (8 | 32)))
+	{
+		FLog("ANIM: %s:%s dihentikan oleh tombol (keys=%d)", g_acroAnim.lib, g_acroAnim.name, (int)wKeys);
+		g_acroAnim.active = false;
+		ped->PlayAnimationFromIndex(0, 4.0f);
+		return NONE;
+	}
+	// animasi sudah selesai / dihapus server
+	if (age > 600 && !ped->IsPlayingAnimation(g_acroAnim.idx + 1))
+	{
+		FLog("ANIM: %s:%s selesai", g_acroAnim.lib, g_acroAnim.name);
+		g_acroAnim.active = false;
+		return NONE;
+	}
+
+	uint32_t v = (uint32_t)(g_acroAnim.idx + 1) & 0xFFFF;
+	v |= (4u << 16);
+	if (g_acroAnim.loop)   v |= (1u << 24);
+	if (g_acroAnim.lockx)  v |= (1u << 25);
+	if (g_acroAnim.locky)  v |= (1u << 26);
+	if (g_acroAnim.freeze) v |= (1u << 27);
+	v |= (1u << 28);
+	return v;
+}
+'''
 wr(p, s)
-print('OK  v4.28: objek bawaan SA-MP (gedung BeachSide terbuka + interior + parkiran) dibuat client')
+
+# server menghapus animasi pemain lokal -> hentikan juga pelacakan
+p = S + '/net/scriptrpc.cpp'
+s = rd(p)
+s = patch(s, r'(if \(pPlayerPed\) \{\s+mat = pPlayerPed->m_pPed->GetMatrix\(\)\.ToRwMatrix\(\);)',
+r"""{
+			extern void AcroAnimClearLocal();
+			if (playerId == pPlayerPool->GetLocalPlayerID()) AcroAnimClearLocal();
+		}
+		if (pPlayerPed) {
+            mat = pPlayerPed->m_pPed->GetMatrix().ToRwMatrix();""", 'clear anim lokal')
+wr(p, s)
+p = S + '/net/localplayer.cpp'
+s = rd(p)
+s += r'''
+void AcroAnimClearLocal()
+{
+	if (g_acroAnim.active) FLog("ANIM: dihapus oleh server (ClearAnimations)");
+	g_acroAnim.active = false;
+}
+'''
+wr(p, s)
+print('OK  v4.29: sinkron animasi (kirim ke server, stop dengan Space/Jump)')
+
+
+# ============================================================================================
+# BAGIAN 58 (v4.29): kendaraan - perbaikan (/arepair) dan komponen (velg, NOS, dll) langsung terlihat.
+#  - Penyebab body rusak tidak pulih: UpdateDamageStatus(0,0,0) hanya memanggil CAutomobile::Fix bila getter damage != 0,
+#    padahal semua getter itu sudah di-stub (selalu 0) -> Fix tidak pernah jalan. Sekarang selalu Fix saat server kirim 0,0,0.
+#    SetVehicleHealth >= 999 dari <999 juga memicu Fix.
+#  - Komponen: event SCM "komponen kendaraan" (AddVehicleComponent) dan "paintjob" sebelumnya dikomentari -> baru muncul saat
+#    kendaraan di-stream ulang (keluar/masuk interior, relog). Sekarang dipasang langsung di main thread.
+# ============================================================================================
+p = S + '/game/vehicle.cpp'
+s = rd(p)
+s = patch(s, r'if\(GetPanelDamageStatus\(\) \|\| GetDoorDamageStatus\(\) \|\| GetLightDamageStatus\(\)\)',
+          'FLog("VEH: CAutomobile::Fix (server kirim damage 0,0,0)");\n\t\t\t\tif(true)', 'fix kendaraan selalu')
+wr(p, s)
+
+p = S + '/net/scriptrpc.cpp'
+s = rd(p)
+s = patch(s, r'pVehicle->SetHealth\(fHealth\);',
+r"""float fOldHealth = pVehicle->m_pVehicle ? pVehicle->m_pVehicle->fHealth : 0.0f;
+			pVehicle->SetHealth(fHealth);
+			if (fHealth >= 999.0f && fOldHealth < 999.0f)
+			{
+				FLog("VEH: health %.0f -> %.0f (kendaraan %d) = perbaikan, panggil Fix", fOldHealth, fHealth, (int)VehicleID);
+				pVehicle->UpdateDamageStatus(0, 0, 0);
+			}""", 'health fix')
+wr(p, s)
+
+p = S + '/game/events.cpp'
+s = rd(p)
+s = patch(s, r'//\s*if\(CStreaming::TryLoadModel\(iComponent\)\)\s*//\s*ScriptCommand\(&add_car_component, iVehicleID, iComponent, &v\);',
+r"""{
+			VEHICLEID vidc = (VEHICLEID)dwParam1;
+			int compc = iComponent;
+			FLog("EVENT komponen: kendaraan %d komponen %d", (int)vidc, compc);
+			if (compc >= 1000 && compc <= 1193)
+			{
+				CGame::PostToMainThread([vidc, compc]() {
+					if (!pNetGame || !pNetGame->GetVehiclePool()) return;
+					CVehicle* pv = pNetGame->GetVehiclePool()->GetAt(vidc);
+					if (!pv) { FLog("EVENT komponen: kendaraan %d belum ada di client", (int)vidc); return; }
+					try {
+						pv->AddComponent(compc);
+						FLog("EVENT komponen: %d terpasang di kendaraan %d", compc, (int)vidc);
+					} catch (const std::exception& ex) {
+						FLog("EVENT komponen: gagal pasang %d: %s", compc, ex.what());
+					}
+				});
+			}
+		}""", 'event komponen')
+s = patch(s, r'//if \(iVehicleID\) ScriptCommand\(&change_car_skin, iVehicleID, dwParam2\);',
+r"""{
+			VEHICLEID vidp = (VEHICLEID)dwParam1;
+			int paintp = iPaintJob;
+			FLog("EVENT paintjob: kendaraan %d paintjob %d", (int)vidp, paintp);
+			if (paintp >= 0 && paintp <= 2)
+			{
+				CGame::PostToMainThread([vidp, paintp]() {
+					if (!pNetGame || !pNetGame->GetVehiclePool()) return;
+					CVehicle* pv = pNetGame->GetVehiclePool()->GetAt(vidp);
+					if (pv) pv->SetPaintJob((uint8_t)paintp);
+				});
+			}
+		}""", 'event paintjob')
+wr(p, s)
+print('OK  v4.29: perbaikan kendaraan + komponen langsung')
