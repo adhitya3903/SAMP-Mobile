@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.30'
+VERSI = 'v4.31'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -4886,3 +4886,176 @@ s = patch(s, r'pRemotePlayer->m_fReportedArmour,',
           'AcroStableArmour(playerId, pRemotePlayer->m_fReportedHealth, pRemotePlayer->m_fReportedArmour),', 'armor stabil')
 wr(p, s)
 print('OK  v4.30: nametag stabil')
+
+
+# ============================================================================================
+# BAGIAN 63 (v4.31): FREEZE ~275 ms tiap 5 detik = diagnostik buatan sendiri.
+#  Bukti dari samp_log v4.30: 360 baris "PATAH" (250-300 ms) untuk 393 blok PROFIL -> tepat 1 per 5 detik.
+#  Penyebab: tiap 5 detik thread render membaca puluhan file sysfs termal/frekuensi (lambat di Qualcomm) + sampler
+#  SIGPROF 8 ms + dladdr ribuan sampel. Semuanya dimatikan; bisa dinyalakan lagi dengan membuat file
+#  Android/data/com.samp.mobile/files/diag.txt .
+# ============================================================================================
+p = S + '/game/hooks.cpp'
+s = rd(p)
+s = patch(s, r'if \(!s_acroSampOn\) \{ s_acroSampOn = true; acroSampStart\(\); \}',
+          'if (!s_acroSampOn) { s_acroSampOn = true; if (access("/storage/emulated/0/Android/data/com.samp.mobile/files/diag.txt", F_OK) == 0) acroSampStart(); }', 'sampler off')
+s = patch_keep(s, r'\n(\s+)acroSampReport\(\);',
+          lambda m: '\n' + m.group(1) + 'if (access("/storage/emulated/0/Android/data/com.samp.mobile/files/diag.txt", F_OK) == 0) acroSampReport();', 'sampler report off')
+s = patch_keep(s, r'\{\n(\s+)static double acroCpuPrev = 0, acroWallPrev = 0;',
+          lambda m: 'if (access("/storage/emulated/0/Android/data/com.samp.mobile/files/diag.txt", F_OK) == 0) {\n' + m.group(1) + 'static double acroCpuPrev = 0, acroWallPrev = 0;', 'termal off')
+if '#include <unistd.h>\n#include <errno.h>' not in s:
+    s = '#include <unistd.h>\n' + s
+wr(p, s)
+print('OK  v4.31: diagnostik periodik (sysfs termal + sampler) dimatikan -> freeze 275 ms/5 dtk hilang')
+
+
+# ============================================================================================
+# BAGIAN 64 (v4.31): health/armor pemain & kendaraan remote loncat acak (log: darah 100,0,100,0,... / 56,49,0,21,...).
+#  Akibatnya bar darah di atas kepala "scrolling" dan kendaraan pemain PC tiba-tiba kena health 0 -> terbakar
+#  -> meledak -> hilang di Android (PC normal). Akar masalah paket belum pasti -> filter: nilai baru harus muncul
+#  3 paket berturut-turut sebelum dipakai; health kendaraan turun ke <250 juga harus 3 paket berturut-turut.
+#  Paket mentah dicatat ("SYNC onfoot/incar ...") tiap 1,5 dtk agar bisa dianalisa.
+# ============================================================================================
+p = S + '/net/remoteplayer.cpp'
+s = rd(p)
+s = patch(s, r'(void CRemotePlayer::Process\(\)\n\{)',
+r"""struct AcroHpDeb { float shown; float cand; int cnt; bool init; };
+static std::unordered_map<const void*, AcroHpDeb> g_acroHpDeb;
+static float AcroDebounce(const void* key, float v, int need)
+{
+	AcroHpDeb& d = g_acroHpDeb[key];
+	if (!d.init) { d.init = true; d.shown = v; d.cand = v; d.cnt = 0; return v; }
+	if (v == d.shown) { d.cnt = 0; d.cand = v; return d.shown; }
+	if (v == d.cand) d.cnt++; else { d.cand = v; d.cnt = 1; }
+	if (d.cnt >= need) { d.shown = v; d.cnt = 0; }
+	return d.shown;
+}
+static std::unordered_map<const void*, int> g_acroVehLow;
+static float AcroVehHp(const void* veh, float v)
+{
+	int& low = g_acroVehLow[veh];
+	AcroHpDeb& d = g_acroHpDeb[veh];
+	if (!d.init) { d.init = true; d.shown = v; }
+	if (v < 250.0f && d.shown >= 250.0f)
+	{
+		if (++low < 3) { FLog("VEH: health sync %.0f diabaikan (sebelumnya %.0f, %d/3)", v, d.shown, low); return d.shown; }
+	}
+	else low = 0;
+	d.shown = v;
+	return v;
+}
+
+void CRemotePlayer::Process()
+{""", 'helper debounce')
+s = patch(s, r'm_fReportedHealth = ofSync->byteHealth;\s*m_fReportedArmour = ofSync->byteArmour;',
+r"""m_fReportedHealth = AcroDebounce((const char*)this + 1, (float)ofSync->byteHealth, 3);
+		m_fReportedArmour = AcroDebounce((const char*)this + 2, (float)ofSync->byteArmour, 3);""", 'deb onfoot')
+s = patch(s, r'm_fReportedHealth = picSync->bytePlayerHealth;\s*m_fReportedArmour = picSync->bytePlayerArmour;',
+r"""m_fReportedHealth = AcroDebounce((const char*)this + 1, (float)picSync->bytePlayerHealth, 3);
+		m_fReportedArmour = AcroDebounce((const char*)this + 2, (float)picSync->bytePlayerArmour, 3);""", 'deb incar')
+s = patch(s, r'm_pCurrentVehicle->SetHealth\(acH\);', 'm_pCurrentVehicle->SetHealth(AcroVehHp(m_pCurrentVehicle, acH));', 'deb incar veh', count=2)
+s = patch(s, r'm_fReportedHealth = psSync->bytePlayerHealth;\s*m_fReportedArmour = psSync->bytePlayerArmour;',
+r"""m_fReportedHealth = AcroDebounce((const char*)this + 1, (float)psSync->bytePlayerHealth, 3);
+	m_fReportedArmour = AcroDebounce((const char*)this + 2, (float)psSync->bytePlayerArmour, 3);""", 'deb passenger')
+if '#include <unordered_map>' not in s.split('CRemotePlayer::Process')[0]:
+    s = s.replace('#include "../vendor/encoding/encoding.h"', '#include "../vendor/encoding/encoding.h"\n#include <unordered_map>', 1)
+wr(p, s)
+
+p = S + '/net/netgame.cpp'
+s = rd(p)
+s = patch(s, r'(\tif \(pRemotePlayer\) \{\n\t\tpRemotePlayer->StoreOnFootFullSyncData\(&ofSync, 0\);)',
+r"""	{
+		static uint32_t s_lastOf = 0; uint32_t nowT = GetTickCount();
+		if (nowT - s_lastOf > 1500)
+		{
+			s_lastOf = nowT;
+			FLog("SYNC onfoot id=%d len=%d hp=%d arm=%d senjata=%d special=%d anim=%08X kec=%.2f,%.2f,%.2f", (int)playerId, (int)pkt->length,
+				(int)ofSync.byteHealth, (int)ofSync.byteArmour, (int)ofSync.byteCurrentWeapon, (int)ofSync.byteSpecialAction,
+				(unsigned)ofSync.dwAnimation, ofSync.vecMoveSpeed.x, ofSync.vecMoveSpeed.y, ofSync.vecMoveSpeed.z);
+		}
+	}
+	if (pRemotePlayer) {
+		pRemotePlayer->StoreOnFootFullSyncData(&ofSync, 0);""", 'log sync onfoot')
+s = patch(s, r'(\tif \(pRemotePlayer\) \{\n\t\tpRemotePlayer->StoreInCarFullSyncData\(&icSync, 0\);)',
+r"""	{
+		static uint32_t s_lastIc = 0; uint32_t nowT = GetTickCount();
+		if (nowT - s_lastIc > 1500)
+		{
+			s_lastIc = nowT;
+			FLog("SYNC incar id=%d len=%d kendaraan=%d hpKend=%.0f hp=%d arm=%d senjata=%d kec=%.2f,%.2f,%.2f", (int)PlayerID, (int)pkt->length,
+				(int)icSync.VehicleID, icSync.fCarHealth, (int)icSync.bytePlayerHealth, (int)icSync.bytePlayerArmour,
+				(int)icSync.byteCurrentWeapon, icSync.vecMoveSpeed.x, icSync.vecMoveSpeed.y, icSync.vecMoveSpeed.z);
+		}
+	}
+	if (pRemotePlayer) {
+		pRemotePlayer->StoreInCarFullSyncData(&icSync, 0);""", 'log sync incar')
+wr(p, s)
+
+p = S + '/playertags.cpp'
+s = rd(p)
+s = patch(s, r'FLog\("TAG: pemain %d darah=%\.1f armor=%\.1f", \(int\)id, health, armour\);',
+r"""{ static uint32_t s_lastTag[MAX_PLAYERS]; if (now - s_lastTag[id] > 1000) { s_lastTag[id] = now; FLog("TAG: pemain %d darah=%.1f armor=%.1f", (int)id, health, armour); } }""", 'tag log rate')
+wr(p, s)
+print('OK  v4.31: filter health acak + log sync mentah')
+
+
+# ============================================================================================
+# BAGIAN 65 (v4.31): AKAR MASALAH health acak / kendaraan terbakar sendiri / bar darah "scrolling" (hanya saat diam).
+#  Log: "HP kendaraan pemain 0 di luar batas: 22278.0" 397 kali, health pemain loncat 0/100/56/49/... saat kendaraan DIAM.
+#  RakNet SA-MP: WriteVector menulis 3 short HANYA bila magnitude > 0.00001. Kendaraan diam punya kecepatan sangat kecil
+#  (non-nol tapi <= 0.00001): pengirim tidak menulis short, tapi pembaca client ini memakai "!= 0" sehingga membaca
+#  48 bit ekstra -> seluruh sisa paket (health kendaraan, health/armor, senjata, dll) bergeser dan jadi sampah.
+#  Perbaikan: ReadVector dan WriteVector memakai ambang 0.00001 seperti SA-MP.
+# ============================================================================================
+p = S + '/vendor/raknet/BitStream_NoTemplate.cpp'
+s = rd(p)
+s = patch(s, r'if \(magnitude!=0\.0f\)', 'if (magnitude > 0.00001f)', 'ReadVector ambang')
+s = patch(s, r'if \(magnitude > 0\.0f\)', 'if (magnitude > 0.00001f)', 'WriteVector ambang')
+wr(p, s)
+p = S + '/vendor/raknet/BitStream.h'
+s = rd(p)
+s = patch(s, r'if \(magnitude!=0\.0\)', 'if (magnitude > 0.00001f)', 'ReadVector tmpl')
+s = patch(s, r'if \(magnitude > 0\.0\)', 'if (magnitude > 0.00001f)', 'WriteVector tmpl')
+wr(p, s)
+print('OK  v4.31: ReadVector/WriteVector ambang 0.00001 (akar masalah sync kendaraan diam)')
+
+
+# ============================================================================================
+# BAGIAN 66 (v4.31): damage PC -> Android, lampu, mesin (server tanpa manual engine/lights)
+#  a) remoteplayer.cpp StoreBulletFullSyncData mengambil ALAMAT pointer (&m_pPed / &m_pVehicle) bukan pointer-nya
+#     -> entity sampah di hook ProcessLineOfSight -> peluru remote tidak kena ped lokal. Hapus '&'.
+#  b) ApplyLightState/ApplyEngineState menulis int mentah (-1/255 jadi 1) -> lampu selalu menyala (lampu rem/belakang
+#     nyala terus). Dijepit ke 0/1 (hanya 1 = nyala).
+#  c) Server non-manual: mesin ON bila kendaraan punya pengemudi (lokal ATAU remote), OFF bila kosong.
+#  d) Kendaraan tanpa pengemudi: pedal rem di-nol-kan supaya lampu rem tidak menempel.
+# ============================================================================================
+p = S + '/net/remoteplayer.cpp'
+s = rd(p)
+s = patch(s, r'reinterpret_cast<CEntityGTA \*>\(&pGame->FindPlayerPed\(\)->m_pPed\)',
+          'reinterpret_cast<CEntityGTA *>(pGame->FindPlayerPed()->m_pPed)', 'bullet ent lokal')
+s = patch(s, r'reinterpret_cast<CEntityGTA \*>\(&pPlayerPed->m_pPed\)',
+          'reinterpret_cast<CEntityGTA *>(pPlayerPed->m_pPed)', 'bullet ent ped')
+s = patch(s, r'reinterpret_cast<CEntityGTA \*>\(&pVehiclePool->GetAt\(\s*btSync->PlayerID\)->m_pVehicle\)',
+          'reinterpret_cast<CEntityGTA *>(pVehiclePool->GetAt(btSync->PlayerID)->m_pVehicle)', 'bullet ent veh')
+wr(p, s)
+
+p = S + '/game/vehicle.cpp'
+s = rd(p)
+s = patch(s, r'm_pVehicle->m_nVehicleFlags\.bEngineOn = iState;',
+          'm_pVehicle->m_nVehicleFlags.bEngineOn = (iState == 1) ? 1 : 0;', 'engine clamp')
+s = patch(s, r'm_pVehicle->m_nVehicleFlags\.bLightsOn = iState;',
+          'm_pVehicle->m_nVehicleFlags.bLightsOn = (iState == 1) ? 1 : 0;', 'lights clamp')
+wr(p, s)
+
+p = S + '/net/vehiclepool.cpp'
+s = rd(p)
+s = patch(s, r'if \(pVehicle->GetEngineState\(\) == -1\) \{\s*if \(!pVehicle->IsDriverLocalPlayer\(\)\)\s*pVehicle->ApplyEngineState\(0\);\s*else\s*pVehicle->ApplyEngineState\(1\);\s*\} else if \(pVehicle->GetEngineState\(\) != -1\) \{\s*pVehicle->ApplyEngineState\(pVehicle->GetEngineState\(\)\);\s*\}',
+r'''{
+                                // v4.31: server non-manual -> mesin ON jika ada pengemudi (lokal/remote)
+                                bool acHasDrv = pVehicle->m_pVehicle && pVehicle->m_pVehicle->pDriver != nullptr;
+                                pVehicle->ApplyEngineState(acHasDrv ? 1 : 0);
+                                if (!acHasDrv && pVehicle->m_pVehicle)
+                                    pVehicle->m_pVehicle->m_fBreakPedal = 0.0f;
+                            }''', 'engine non-manual')
+wr(p, s)
+print('OK  v4.31: damage PC->Android (pointer entity), lampu & mesin non-manual')
