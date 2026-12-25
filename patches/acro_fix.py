@@ -5059,3 +5059,58 @@ r'''{
                             }''', 'engine non-manual')
 wr(p, s)
 print('OK  v4.31: damage PC->Android (pointer entity), lampu & mesin non-manual')
+
+
+# ============================================================================================
+# BAGIAN 67 (v4.31): (a) damage senjata PC -> Android dikirim ke server dengan nilai standar SA-MP
+#  Log: TAKE untuk senjata 29/30 terkirim tetapi faktor=8.00 (x0.33 = 2.64) padahal standar SA-MP AK/M4 = 30 (x0.33 = 9.9).
+#  Server RP yang memvalidasi/menghitung dari 'amount' menolak/mengabaikan nilai kecil -> darah tidak berkurang.
+#  (b) lampu rem menempel: untuk kendaraan yang disupir pemain remote, pedal rem/handbrake mengikuti tombol PC
+#      (KEY_JUMP = rem, KEY_HANDBRAKE = rem tangan); kalau tidak ditekan -> 0.
+# ============================================================================================
+p = S + '/game/hooks.cpp'
+s = rd(p)
+s = patch(s, r'(?=bool ComputeDamageResponse\(CPedDamageResponseCalculator\* calculator, CPedGTA\* pPed\))',
+r'''// v4.31: nilai damage senjata api standar SA-MP (weapon.dat; dikali 0.33 saat dikirim)
+static float AcroGunFactor(int w, float def)
+{
+	switch (w) {
+		case 22: return 25.0f;  case 23: return 40.0f;  case 24: return 140.0f;
+		case 25: return 10.0f;  case 26: return 10.0f;  case 27: return 10.0f;
+		case 28: return 20.0f;  case 29: return 25.0f;  case 30: return 30.0f;
+		case 31: return 30.0f;  case 32: return 20.0f;  case 33: return 75.0f;
+		case 34: return 125.0f;
+	}
+	return def;
+}
+''', 'AcroGunFactor')
+s = patch(s, r'pLocalPlayer->SendTakeDamageEvent\(PlayerID,\s*calculator->m_fDamageFactor,',
+          'pLocalPlayer->SendTakeDamageEvent(PlayerID, AcroGunFactor((int)calculator->m_weaponType, calculator->m_fDamageFactor),', 'TAKE faktor standar')
+wr(p, s)
+
+p = S + '/net/vehiclepool.cpp'
+s = rd(p)
+s = patch(s, r'(?=if \(pVehicle->m_pVehicle != m_pGTAVehicles\[VehicleID\]\))',
+r'''// v4.31: rem/lampu rem untuk kendaraan yang disupir pemain remote mengikuti tombol PC
+                        if (pVehicle->m_pVehicle && pVehicle->m_pVehicle->pDriver &&
+                            pVehicle->m_pVehicle->pDriver != GamePool_FindPlayerPed())
+                        {
+                            PLAYERID acDrvId = FindPlayerIDFromGtaPtr((CEntityGTA*)pVehicle->m_pVehicle->pDriver);
+                            CRemotePlayer* acRp = (acDrvId != INVALID_PLAYER_ID) ? pNetGame->GetPlayerPool()->GetAt(acDrvId) : nullptr;
+                            if (acRp && acRp->GetPlayerPed())
+                            {
+                                uint8_t acNum = acRp->GetPlayerPed()->m_bytePlayerNumber;
+                                if (acNum < PLAYER_PED_SLOTS)
+                                {
+                                    pVehicle->m_pVehicle->m_fBreakPedal = RemotePlayerKeys[acNum].bKeys[KEY_JUMP] ? 1.0f : 0.0f;
+                                    if (!RemotePlayerKeys[acNum].bKeys[KEY_HANDBRAKE])
+                                        pVehicle->m_pVehicle->m_nVehicleFlags.bIsHandbrakeOn = 0;
+                                }
+                            }
+                        }
+
+                        ''', 'rem remote')
+s = patch(s, r'(?=void CVehiclePool::Process\(\))',
+          'extern PLAYERID FindPlayerIDFromGtaPtr(CEntityGTA* pEntity);\n', 'extern FindPlayerID')
+wr(p, s)
+print('OK  v4.31: faktor damage senjata standar + rem remote')
