@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.31'
+VERSI = 'v4.32'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -5114,3 +5114,55 @@ s = patch(s, r'(?=void CVehiclePool::Process\(\))',
           'extern PLAYERID FindPlayerIDFromGtaPtr(CEntityGTA* pEntity);\n', 'extern FindPlayerID')
 wr(p, s)
 print('OK  v4.31: faktor damage senjata standar + rem remote')
+
+
+# ============================================================================================
+# BAGIAN 68 (v4.32): lampu rem remote + log diagnostik tembakan masuk
+#  a) pad.cpp AllVehicles__ProcessControl_hook: SETELAH ProcessControl asli (dan sebelum PreRender), untuk kendaraan
+#     yang disupir pemain remote paksa m_fBreakPedal/m_fGasPedal sesuai tombol PC (rem tidak menempel).
+#     Log 'LAMPU:' tiap 2 dtk berisi tombol, pedal dan flag lampu -> bukti untuk build berikutnya.
+#  b) netgame.cpp Packet_BulletSync: log 'BULLET:' (rate limit) -> membuktikan apakah tembakan PC sampai ke client.
+# ============================================================================================
+p = S + '/game/pad.cpp'
+s = rd(p)
+s = patch(s, r'\(\( void \(\*\)\(CVehicleGTA\*\)\)\(g_libGTASA \+ call_addr \+ \(VER_x32 \? 1 : 0\)\)\)\(pVehicle\);\s*if \(acRemote\) CWorld::PlayerInFocus = acOldFocus;',
+r'''(( void (*)(CVehicleGTA*))(g_libGTASA + call_addr + (VER_x32 ? 1 : 0)))(pVehicle);
+
+        if (acRemote)
+        {
+            bool acBrake = RemotePlayerKeys[acDrv].bKeys[ePadKeys::KEY_JUMP];
+            bool acGas = RemotePlayerKeys[acDrv].bKeys[ePadKeys::KEY_SPRINT];
+            pVehicle->m_fBreakPedal = acBrake ? 1.0f : 0.0f;
+            if (!acGas && !acBrake) pVehicle->m_fGasPedal = 0.0f;
+            static uint32_t s_acLampLog = 0;
+            uint32_t acNow = GetTickCount();
+            if (acNow - s_acLampLog > 2000)
+            {
+                s_acLampLog = acNow;
+                extern void FLog(const char* fmt, ...);
+                FLog("LAMPU: pengemudi=%d gas=%d rem=%d rtangan=%d | pedalGas=%.2f pedalRem=%.2f lampu=%d mesin=%d rtanganFlag=%d",
+                     (int)acDrv, (int)acGas, (int)acBrake, (int)RemotePlayerKeys[acDrv].bKeys[ePadKeys::KEY_HANDBRAKE],
+                     pVehicle->m_fGasPedal, pVehicle->m_fBreakPedal, (int)pVehicle->m_nVehicleFlags.bLightsOn,
+                     (int)pVehicle->m_nVehicleFlags.bEngineOn, (int)pVehicle->m_nVehicleFlags.bIsHandbrakeOn);
+            }
+        }
+
+        if (acRemote) CWorld::PlayerInFocus = acOldFocus;''', 'pedal setelah ProcessControl')
+wr(p, s)
+
+p = S + '/net/netgame.cpp'
+s = rd(p)
+s = patch(s, r'(bsData\.Read\(\(char\*\)&btSync, sizeof\(BULLET_SYNC_DATA\)\);)',
+r'''bsData.Read((char*)&btSync, sizeof(BULLET_SYNC_DATA));
+	{
+		extern int g_iLagCompensationMode;
+		static uint32_t s_lastBl = 0; uint32_t nowBl = GetTickCount();
+		if (nowBl - s_lastBl > 300)
+		{
+			s_lastBl = nowBl;
+			FLog("BULLET: dari=%d senjata=%d tipeHit=%d target=%d modeLag=%d", (int)PlayerID, (int)btSync.byteWeaponID,
+				(int)btSync.byteHitType, (int)btSync.PlayerID, g_iLagCompensationMode);
+		}
+	}''', 'log bullet')
+wr(p, s)
+print('OK  v4.32: pedal rem remote setelah ProcessControl + log LAMPU/BULLET')
