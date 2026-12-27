@@ -5247,8 +5247,8 @@ print('OK  v4.33: hex dump RPC tak dikenal')
 
 
 # ========================================================================
-# BAGIAN 72 (AcroENB): GLES2 post-process + prototipe water enhancement screen-space.
-# Water mask heuristik warna/posisi layar; bukan hook material air RenderWare yang sesungguhnya.
+# BAGIAN 72 (AcroENB): GLES2 post-process kuat + screen-space water prototype.
+# Efek air memakai deteksi warna/luminance, bukan hook material air RenderWare.
 # Efek dijalankan setelah RenderEffects() dan sebelum Render2dStuff()/HUD.
 # CMakeLists memakai GLOB_RECURSE, jadi AcroENB.cpp otomatis ikut build.
 p = S + '/game/AcroENB.h'
@@ -5279,12 +5279,12 @@ namespace AcroENB {
 namespace {
 struct Settings {
     bool enabled = true;
-    GLfloat strength = 0.30f;
-    GLfloat bloom = 0.025f;
-    GLfloat saturation = 1.04f;
-    GLfloat contrast = 1.025f;
-    GLfloat exposure = 1.0f;
-    GLfloat waterStrength = 0.82f;
+    GLfloat strength = 0.72f;
+    GLfloat bloom = 0.085f;
+    GLfloat saturation = 1.18f;
+    GLfloat contrast = 1.12f;
+    GLfloat exposure = 1.04f;
+    GLfloat waterStrength = 1.0f;
 };
 struct AttribState {
     GLint enabled = 0;
@@ -5342,12 +5342,18 @@ static const char* kFragmentShader =
     " vec3 outColor=mix(src.rgb,clamp(c,0.0,1.0),uStrength)+b*uBloom;\n"
     " float blueDiff=src.b-max(src.r,src.g);\n"
     " float lum=dot(src.rgb,vec3(0.2126,0.7152,0.0722));\n"
-    " float waterMask=smoothstep(0.025,0.105,blueDiff)*(1.0-smoothstep(0.34,0.58,lum))*(1.0-smoothstep(0.56,0.70,vTexCoord.y));\n"
-    " float waveA=sin(vTexCoord.x*190.0+vTexCoord.y*57.0+uTime*1.8);\n"
-    " float waveB=sin(vTexCoord.x*83.0-vTexCoord.y*121.0-uTime*1.15);\n"
-    " float ripple=pow(max(0.0,waveA*0.55+waveB*0.45),15.0);\n"
-    " vec3 waterColor=mix(src.rgb,vec3(0.012,0.22,0.31),0.38)+vec3(0.10,0.19,0.23)*ripple;\n"
-    " outColor=mix(outColor,waterColor,waterMask*uWaterStrength);\n"
+    " float waterMask=smoothstep(0.012,0.075,blueDiff)*(1.0-smoothstep(0.18,0.48,lum))*(1.0-smoothstep(0.52,0.78,vTexCoord.y));\n"
+    " float waveA=sin(vTexCoord.x*245.0+vTexCoord.y*73.0+uTime*2.7);\n"
+    " float waveB=sin(vTexCoord.x*117.0-vTexCoord.y*161.0-uTime*1.9);\n"
+    " float ripple=pow(abs(waveA*0.58+waveB*0.42),18.0);\n"
+    " vec3 waterColor=mix(src.rgb,vec3(0.008,0.24,0.38),0.58)+vec3(0.18,0.30,0.34)*ripple;\n"
+    " outColor=mix(outColor,waterColor,clamp(waterMask*uWaterStrength,0.0,1.0));\n"
+    " float sceneLum=dot(outColor,vec3(0.2126,0.7152,0.0722));\n"
+    " outColor+=vec3(0.055,0.030,0.005)*smoothstep(0.42,0.92,sceneLum);\n"
+    " outColor-=vec3(0.018,0.012,0.025)*(1.0-smoothstep(0.04,0.42,sceneLum));\n"
+    " vec2 vigUV=vTexCoord-vec2(0.5);\n"
+    " float vignette=1.0-0.24*smoothstep(0.34,0.78,length(vigUV));\n"
+    " outColor*=vignette;\n"
     " gl_FragColor=vec4(clamp(outColor,0.0,1.0),src.a);\n"
     "}\n";
 
@@ -5382,6 +5388,8 @@ static void LoadConfig() {
             g_settings.contrast = Clamp(value, 0.5f, 1.8f);
         else if (std::sscanf(line, "exposure=%f", &value) == 1)
             g_settings.exposure = Clamp(value, 0.5f, 1.8f);
+        else if (std::sscanf(line, "water_strength=%f", &value) == 1)
+            g_settings.waterStrength = Clamp(value, 0.0f, 1.0f);
     }
     std::fclose(file);
 }
@@ -5397,15 +5405,17 @@ static void SelectAdaptiveProfile() {
                          renderer.find("mali-4") != std::string::npos;
     const bool adreno610 = renderer.find("adreno 610") != std::string::npos;
     if (oldMali || lowRam) {
-        g_settings.strength = 0.22f; g_settings.bloom = 0.0f;
-        g_settings.saturation = 1.02f; g_settings.contrast = 1.015f;
-        g_settings.exposure = 1.0f;
+        g_settings.strength = 0.58f; g_settings.bloom = 0.025f;
+        g_settings.saturation = 1.12f; g_settings.contrast = 1.08f;
+        g_settings.exposure = 1.02f; g_settings.waterStrength = 1.0f;
     } else if (adreno610) {
-        g_settings.strength = 0.38f; g_settings.bloom = 0.045f;
-        g_settings.saturation = 1.05f; g_settings.contrast = 1.035f;
-        g_settings.exposure = 1.0f;
+        g_settings.strength = 0.76f; g_settings.bloom = 0.10f;
+        g_settings.saturation = 1.20f; g_settings.contrast = 1.13f;
+        g_settings.exposure = 1.04f; g_settings.waterStrength = 1.0f;
     } else {
-        g_settings.strength = 0.30f; g_settings.bloom = 0.02f;
+        g_settings.strength = 0.68f; g_settings.bloom = 0.07f;
+        g_settings.saturation = 1.15f; g_settings.contrast = 1.10f;
+        g_settings.exposure = 1.03f; g_settings.waterStrength = 1.0f;
     }
     LoadConfig();
     FLog("AcroENB: GPU=%s RAM=%llu MB strength=%.2f bloom=%.3f",
@@ -5606,17 +5616,17 @@ with open(p, 'w', encoding='utf-8', newline='') as f:
 # Salin ke Android/data/com.samp.mobile/files/SAMP/enb_android.ini untuk override.
 enabled=1
 # strength: 0.0 - 1.0
-strength=0.30
+strength=0.72
 # bloom: 0.0 - 0.25
-bloom=0.025
+bloom=0.085
 # saturation: 0.0 - 2.0
-saturation=1.04
+saturation=1.18
 # contrast: 0.5 - 1.8
-contrast=1.025
+contrast=1.12
 # exposure: 0.5 - 1.8
-exposure=1.0
+exposure=1.04
 # water_strength: 0.0 - 1.0 (screen-space prototype)
-water_strength=0.82
+water_strength=1.0
 ''')
 print('OK  AcroENB: modul GLES2 + hook pasca-efek + preset')
 print('SELESAI: patch AcroFix + AcroENB Android')
