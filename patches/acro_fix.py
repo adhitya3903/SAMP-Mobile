@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.35'
+VERSI = 'v4.36'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -5186,7 +5186,9 @@ s = patch(s, r'RwTexture\* tex;\s*if \(strncmp\(szSlot, "none", 5u\)\)', 'RwText
 wr(p, s)
 print('OK  v4.32: font name terminator + RwTexture* tex = nullptr')
 
+# ============================================================================================
 # BAGIAN 70 (v4.33): crash SIGSEGV di CObjectPool::LookupGtaPtr (render) saat login server dgn ~1000 objek
+# ============================================================================================
 #  - ID objek dari server tidak dicek batas (>=1000 menulis di luar array), GetAt off-by-one
 #  - map menyimpan pointer CObject mentah -> bisa dangling; sekarang simpan index & divalidasi
 p = S + '/net/objectpool.h'
@@ -5228,7 +5230,9 @@ s = patch(s, r'CObject\* CObjectPool::LookupGtaPtr\(const void\* p\)\s*\{.*?\n\}
 wr(p, s)
 print('OK  v4.33: objectpool batas ID + lookup tervalidasi')
 
+# ============================================================================================
 # BAGIAN 71 (v4.33): hex dump RPC yang belum dikenal (cari cara server UIF kirim audio stream)
+# ============================================================================================
 p = S + '/vendor/raknet/RakPeer.cpp'
 s = rd(p)
 s = patch(s, r'FLog\("RPC masuk id=%u terdaftar=%d \(kemungkinan mod kendaraan runtime\)", idChk, rpcIndex != UNDEFINED_RPC_INDEX \? 1 : 0\);',
@@ -5245,7 +5249,9 @@ s = patch(s, r'FLog\("RPC masuk id=%u terdaftar=%d \(kemungkinan mod kendaraan r
 wr(p, s)
 print('OK  v4.33: hex dump RPC tak dikenal')
 
+# ============================================================================================
 # BAGIAN 72 (v4.34): lampu belakang nyala terus, log gaya bertarung (crash tinju 0.3.DL), alasan gagal unduh audio
+# ============================================================================================
 p = S + '/game/Entity/CVehicleGTA.cpp'
 s = rd(p)
 s = patch(s, r'void CVehicle__DoVehicleLights_hook\(CVehicleGTA\* thiz, CMatrix \*matVehicle, uint32 nLightFlags\)\s*\{.*?\n\}\n',
@@ -5327,7 +5333,9 @@ bool acroJavaFetch(''', 'audio func err')
 wr(p, s)
 print('OK  v4.34: lampu belakang, fightstyle, alasan unduh audio')
 
+# ============================================================================================
 # BAGIAN 73 (v4.34): versi di layar loading (pojok kanan atas) mengikuti versi patch.
+# ============================================================================================
 # VERSI 'v4.34' -> versionName '0.4.34' ; versionCode = 1000 + nomor build supaya selalu naik di atas 105 lama.
 _vn = '0.' + VERSI.lstrip('v')
 _vc = 1000 + int(VERSI.split('.')[-1])
@@ -5338,7 +5346,9 @@ s = patch(s, r'versionCode \d+', 'versionCode %d' % _vc, 'versionCode')
 wr(p, s)
 print('OK  versi layar loading: %s (kode %d)' % (_vn, _vc))
 
+# ============================================================================================
 # BAGIAN 74 (v4.35): lampu belakang (tekstur menyala hanya bila benar-benar menyala), gembok textdraw, plat nomor dari server
+# ============================================================================================
 # 74a. DoTailLightEffect versi sendiri selalu mengembalikan true -> tekstur lampu belakang selalu "menyala" saat mobil dikemudikan.
 #      Kembalikan true hanya bila lampu/rem/mundur memang aktif.
 p = S + '/game/Entity/CVehicleGTA.cpp'
@@ -5436,3 +5446,85 @@ s = rd(p)
 s = patch(s, r'    if \(m_TextDrawData\.iTextureSlot != -1 && m_TextDrawData\.iTextureSlot != 0x0 && TextDrawTexture\[m_TextDrawData\.iTextureSlot\]\) RwTextureDestroy\(\(RwTexture\*\)TextDrawTexture\[m_TextDrawData\.iTextureSlot\]\);\n', '', 'textdraw double destroy')
 wr(p, s)
 print('OK  v4.35: lampu belakang, gembok textdraw, plat nomor server')
+
+# ============================================================================================
+# BAGIAN 75 (v4.36): damage PC -> Android tidak masuk padahal paket BULLET (hit pemain lokal) sampai.
+#  Log: BULLET dari=0 senjata=30 tipeHit=1 target=<id lokal>, tetapi tidak pernah ada baris DMG/TAKE untuk senjata api,
+#  artinya peluru palsu di sisi Android tidak memicu ComputeDamageResponse.
+#  Perbaikan: bila dalam 120 ms setelah BULLET yang menarget pemain lokal tidak ada TAKE dari jalur normal,
+#  client mengirim TAKE sendiri (faktor standar senjata) dan mengurangi armor/HP lokal.
+# ============================================================================================
+p = S + '/game/hooks.cpp'
+s = rd(p)
+s = patch(s, r'static float AcroGunFactor\(int w, float def\)', 'float AcroGunFactor(int w, float def)', 'AcroGunFactor non-static')
+s = patch(s, r'(\t\tPlayerID = FindPlayerIDFromGtaPtr\(pDamager\);\n)',
+          '\t\tPlayerID = FindPlayerIDFromGtaPtr(pDamager);\n\t\tif ((int)calculator->m_weaponType >= 22 && (int)calculator->m_weaponType <= 34) g_acroLastTakeTick = GetTickCount();\n', 'tandai TAKE normal')
+s = patch(s, r'bool ComputeDamageResponse\(CPedDamageResponseCalculator\* calculator, CPedGTA\* pPed\)',
+          'extern uint32_t g_acroLastTakeTick;\nbool ComputeDamageResponse(CPedDamageResponseCalculator* calculator, CPedGTA* pPed)', 'extern tick')
+wr(p, s)
+
+p = S + '/net/netgame.cpp'
+s = rd(p)
+s = patch(s, r'void CNetGame::Process\(\)\n\{',
+r"""uint32_t g_acroLastTakeTick = 0;
+extern CNetGame* pNetGame;
+extern float AcroGunFactor(int w, float def);
+struct AcroPendBullet { uint32_t tick; uint8_t weapon; PLAYERID shooter; };
+static AcroPendBullet g_acroPend[32];
+static int g_acroPendN = 0;
+
+static void AcroProcessPendingBullets()
+{
+	if (g_acroPendN <= 0) return;
+	uint32_t now = GetTickCount();
+	int keep = 0;
+	for (int i = 0; i < g_acroPendN; i++)
+	{
+		AcroPendBullet b = g_acroPend[i];
+		if (g_acroLastTakeTick && (int32_t)(g_acroLastTakeTick - b.tick) >= 0) continue; // jalur normal sudah mengirim TAKE
+		if (now - b.tick < 120) { g_acroPend[keep++] = b; continue; }
+
+		CPlayerPool* pp = (pNetGame ? pNetGame->GetPlayerPool() : nullptr);
+		CLocalPlayer* lp = pp ? pp->GetLocalPlayer() : nullptr;
+		CPlayerPed* ped = lp ? lp->GetPlayerPed() : nullptr;
+		if (!ped || ped->IsDead()) continue;
+
+		float factor = AcroGunFactor((int)b.weapon, 10.0f);
+		float dmg = factor * 0.33f;
+		FLog("DAMAGE cadangan: tembakan dari=%d senjata=%d tidak memicu TAKE normal, kirim TAKE %.2f", (int)b.shooter, (int)b.weapon, dmg);
+		lp->SendTakeDamageEvent(b.shooter, factor, (int)b.weapon, 3);
+
+		float armour = ped->GetArmour();
+		if (armour > 0.0f)
+		{
+			float used = (armour < dmg) ? armour : dmg;
+			ped->SetArmour(armour - used);
+			dmg -= used;
+		}
+		if (dmg > 0.0f)
+		{
+			float hp = ped->GetHealth() - dmg;
+			ped->SetHealth(hp > 0.0f ? hp : 0.0f);
+		}
+	}
+	g_acroPendN = keep;
+}
+
+void CNetGame::Process()
+{
+	AcroProcessPendingBullets();""", 'pending bullet proses')
+s = patch(s, r'(\tCPlayerPool\* pPlayerPool = GetPlayerPool\(\);\n\tCRemotePlayer\* pRemotePlayer = pPlayerPool->GetAt\(PlayerID\);\n\tif \(pRemotePlayer\)\n\t\tpRemotePlayer->StoreBulletFullSyncData\(&btSync\);)',
+r"""	CPlayerPool* pPlayerPool = GetPlayerPool();
+	if (btSync.byteHitType == BULLET_HIT_TYPE_PLAYER && pPlayerPool && btSync.PlayerID == pPlayerPool->GetLocalPlayerID() &&
+		btSync.byteWeaponID >= 22 && btSync.byteWeaponID <= 34 && g_acroPendN < 32)
+	{
+		g_acroPend[g_acroPendN].tick = GetTickCount();
+		g_acroPend[g_acroPendN].weapon = btSync.byteWeaponID;
+		g_acroPend[g_acroPendN].shooter = PlayerID;
+		g_acroPendN++;
+	}
+	CRemotePlayer* pRemotePlayer = pPlayerPool->GetAt(PlayerID);
+	if (pRemotePlayer)
+		pRemotePlayer->StoreBulletFullSyncData(&btSync);""", 'pending bullet catat')
+wr(p, s)
+print('OK  v4.36: damage cadangan PC -> Android')
