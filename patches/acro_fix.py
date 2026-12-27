@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.33'
+VERSI = 'v4.34'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -5244,3 +5244,96 @@ s = patch(s, r'FLog\("RPC masuk id=%u terdaftar=%d \(kemungkinan mod kendaraan r
 				}''', 'rpc hex dump')
 wr(p, s)
 print('OK  v4.33: hex dump RPC tak dikenal')
+
+# BAGIAN 72 (v4.34): lampu belakang nyala terus, log gaya bertarung (crash tinju 0.3.DL), alasan gagal unduh audio
+p = S + '/game/Entity/CVehicleGTA.cpp'
+s = rd(p)
+s = patch(s, r'void CVehicle__DoVehicleLights_hook\(CVehicleGTA\* thiz, CMatrix \*matVehicle, uint32 nLightFlags\)\s*\{.*?\n\}\n',
+'''void CVehicle__DoVehicleLights_hook(CVehicleGTA* thiz, CMatrix *matVehicle, uint32 nLightFlags)
+{
+    // mesin dipaksa hidup hanya bila lampu memang dinyalakan server; kalau tidak, lampu belakang ikut nyala terus.
+    // pedal rem kendaraan tanpa pengemudi diabaikan saat render lampu (game memberi nilai > 0 pada mobil parkir).
+    uint8_t old = thiz->m_nVehicleFlags.bEngineOn;
+    float oldBrake = thiz->m_fBreakPedal;
+    if (thiz->m_nVehicleFlags.bLightsOn) thiz->m_nVehicleFlags.bEngineOn = 1;
+    if (!thiz->pDriver) thiz->m_fBreakPedal = 0.0f;
+    CVehicle__DoVehicleLights(thiz, matVehicle, nLightFlags);
+    thiz->m_nVehicleFlags.bEngineOn = old;
+    thiz->m_fBreakPedal = oldBrake;
+}
+''', 'DoVehicleLights lampu belakang')
+wr(p, s)
+
+p = S + '/net/scriptrpc.cpp'
+s = rd(p)
+s = patch(s, r'(\tif \(pPlayerPed\) \{\n\t\tpPlayerPed->SetFightingStyle\(byteStyle\);)',
+'''	FLog("FIGHTSTYLE: pemain=%d gaya=%d", (int)PlayerID, (int)byteStyle);
+	if (!(byteStyle == 4 || byteStyle == 5 || byteStyle == 6 || byteStyle == 7 || byteStyle == 15 || byteStyle == 16))
+	{
+		FLog("FIGHTSTYLE: gaya %d tidak dikenal game, dipakai 4 (normal)", (int)byteStyle);
+		byteStyle = 4;
+	}
+	if (pPlayerPed) {
+		pPlayerPed->SetFightingStyle(byteStyle);''', 'fightstyle clamp')
+wr(p, s)
+
+p = S + '/net/remoteplayer.cpp'
+s = rd(p)
+s = patch(s, r'\t\tif \(byteFightingStyle != 4\) \{\n\t\t\tpPlayerPed->SetFightingStyle\(byteFightingStyle\);',
+'''		FLog("FIGHTSTYLE: spawn pemain=%d gaya=%d", (int)m_PlayerID, (int)byteFightingStyle);
+		if (byteFightingStyle != 4 && (byteFightingStyle == 5 || byteFightingStyle == 6 || byteFightingStyle == 7 || byteFightingStyle == 15 || byteFightingStyle == 16)) {
+			pPlayerPed->SetFightingStyle(byteFightingStyle);''', 'fightstyle spawn')
+wr(p, s)
+
+p = M + '/java/com/samp/mobile/game/SAMP.java'
+s = rd(p)
+s = patch(s, r'            if \(c == null \|\| c\.getResponseCode\(\) != 200\) return null;',
+          '            if (c == null) { acroLastErr = "koneksi null"; return null; }\n            if (c.getResponseCode() != 200) { acroLastErr = "HTTP " + c.getResponseCode(); return null; }', 'java err http')
+s = patch(s, r'        \} catch \(Throwable t\) \{\n            return null;\n        \} finally \{\n            if \(c != null\) c\.disconnect\(\);',
+          '        } catch (Throwable t) {\n            acroLastErr = String.valueOf(t);\n            return null;\n        } finally {\n            if (c != null) c.disconnect();', 'java err catch')
+s = patch(s, r'    public String acroFetch\(String urlStr\) \{',
+          '    public String acroLastErr = "";\n    public String acroGetErr() { return acroLastErr; }\n    public String acroFetch(String urlStr) {\n        acroLastErr = "";', 'java err field')
+s = patch(s, r'java\.io\.File f = new java\.io\.File\(getCacheDir\(\), "acro_stream\.mp3"\);',
+          'java.io.File f = new java.io.File(getCacheDir(), "acro_stream_" + (System.currentTimeMillis() % 100000) + ".mp3");', 'java file unik')
+wr(p, s)
+
+p = S + '/audiostream.cpp'
+s = rd(p)
+s = patch(s, r'\t\telse FLog\("Audio: unduh Java gagal \(stream langsung/terlalu besar/tidak terjangkau\)"\);',
+r'''		else
+		{
+			FLog("Audio: unduh Java gagal (stream langsung/terlalu besar/tidak terjangkau)");
+			acroLogJavaErr();
+		}''', 'audio log alasan')
+s = patch(s, r'(bool acroJavaFetch\()',
+r'''void acroLogJavaErr()
+{
+	JNIEnv* env = nullptr; bool attached = false;
+	if (javaVM->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK) { if (javaVM->AttachCurrentThread(&env, nullptr) != JNI_OK) return; attached = true; }
+	jclass cls = env->GetObjectClass(pJavaWrapper->activity);
+	jmethodID mid = cls ? env->GetMethodID(cls, "acroGetErr", "()Ljava/lang/String;") : nullptr;
+	if (mid)
+	{
+		jstring r = (jstring)env->CallObjectMethod(pJavaWrapper->activity, mid);
+		if (env->ExceptionCheck()) { env->ExceptionClear(); r = nullptr; }
+		if (r) { const char* c = env->GetStringUTFChars(r, 0); FLog("Audio: alasan gagal unduh Java: %s", c); env->ReleaseStringUTFChars(r, c); env->DeleteLocalRef(r); }
+	}
+	else if (env->ExceptionCheck()) env->ExceptionClear();
+	if (cls) env->DeleteLocalRef(cls);
+	if (attached) javaVM->DetachCurrentThread();
+}
+
+bool acroJavaFetch(''', 'audio func err')
+wr(p, s)
+print('OK  v4.34: lampu belakang, fightstyle, alasan unduh audio')
+
+# BAGIAN 73 (v4.34): versi di layar loading (pojok kanan atas) mengikuti versi patch.
+# VERSI 'v4.34' -> versionName '0.4.34' ; versionCode = 1000 + nomor build supaya selalu naik di atas 105 lama.
+_vn = '0.' + VERSI.lstrip('v')
+_vc = 1000 + int(VERSI.split('.')[-1])
+p = 'app/build.gradle'
+s = rd(p)
+s = patch(s, r'versionName "[^"]*"', 'versionName "%s"' % _vn, 'versionName')
+s = patch(s, r'versionCode \d+', 'versionCode %d' % _vc, 'versionCode')
+wr(p, s)
+print('OK  versi layar loading: %s (kode %d)' % (_vn, _vc))
