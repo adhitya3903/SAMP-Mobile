@@ -5278,11 +5278,11 @@ namespace AcroENB {
 namespace {
 struct Settings {
     bool enabled = true;
-    GLfloat strength = 0.72f;
-    GLfloat bloom = 0.085f;
-    GLfloat saturation = 1.18f;
-    GLfloat contrast = 1.12f;
-    GLfloat exposure = 1.04f;
+    GLfloat strength = 0.92f;
+    GLfloat bloom = 0.14f;
+    GLfloat saturation = 1.30f;
+    GLfloat contrast = 1.20f;
+    GLfloat exposure = 1.07f;
     GLfloat waterStrength = 1.0f;
 };
 struct AttribState {
@@ -5306,6 +5306,7 @@ static GLint g_strength = -1, g_bloom = -1;
 static GLint g_saturation = -1, g_contrast = -1, g_exposure = -1;
 static GLint g_waterStrength = -1, g_time = -1;
 static GLfloat g_timeValue = 0.0f;
+static unsigned int g_logFrames = 0;
 static GLint g_textureWidth = 0, g_textureHeight = 0;
 
 static const char* kVertexShader =
@@ -5345,18 +5346,17 @@ static const char* kFragmentShader =
     " float waterHue=smoothstep(-0.035,0.035,blueDiff);\n"
     " float waterDark=1.0-smoothstep(0.22,0.68,lum);\n"
     " float waterLowChroma=1.0-smoothstep(0.12,0.42,chroma);\n"
-    " float waterBand=1.0-smoothstep(0.43,0.72,vTexCoord.y);\n"
-    " float waterMask=clamp(waterHue*0.65+waterLowChroma*0.35,0.0,1.0)*waterDark*waterBand;\n"
+    " float waterMask=clamp(waterHue*0.72+waterLowChroma*0.48,0.0,1.0)*waterDark;\n"
     " float waveA=sin(vTexCoord.x*310.0+vTexCoord.y*91.0+uTime*3.8);\n"
     " float waveB=sin(vTexCoord.x*147.0-vTexCoord.y*191.0-uTime*2.6);\n"
     " float ripple=pow(max(0.0,waveA*0.52+waveB*0.48),10.0);\n"
     " vec3 waterColor=mix(src.rgb,vec3(0.004,0.27,0.48),0.72)+vec3(0.22,0.36,0.42)*ripple;\n"
     " outColor=mix(outColor,waterColor,clamp(waterMask*uWaterStrength,0.0,1.0));\n"
     " float sceneLum=dot(outColor,vec3(0.2126,0.7152,0.0722));\n"
-    " outColor+=vec3(0.055,0.030,0.005)*smoothstep(0.42,0.92,sceneLum);\n"
-    " outColor-=vec3(0.018,0.012,0.025)*(1.0-smoothstep(0.04,0.42,sceneLum));\n"
+    " outColor+=vec3(0.105,0.060,0.012)*smoothstep(0.38,0.86,sceneLum);\n"
+    " outColor-=vec3(0.035,0.026,0.045)*(1.0-smoothstep(0.05,0.46,sceneLum));\n"
     " vec2 vigUV=vTexCoord-vec2(0.5);\n"
-    " float vignette=1.0-0.24*smoothstep(0.34,0.78,length(vigUV));\n"
+    " float vignette=1.0-0.30*smoothstep(0.30,0.78,length(vigUV));\n"
     " outColor*=vignette;\n"
     " gl_FragColor=vec4(clamp(outColor,0.0,1.0),src.a);\n"
     "}\n";
@@ -5409,17 +5409,17 @@ static void SelectAdaptiveProfile() {
                          renderer.find("mali-4") != std::string::npos;
     const bool adreno610 = renderer.find("adreno 610") != std::string::npos;
     if (oldMali || lowRam) {
-        g_settings.strength = 0.58f; g_settings.bloom = 0.025f;
-        g_settings.saturation = 1.12f; g_settings.contrast = 1.08f;
-        g_settings.exposure = 1.02f; g_settings.waterStrength = 1.0f;
+        g_settings.strength = 0.82f; g_settings.bloom = 0.06f;
+        g_settings.saturation = 1.22f; g_settings.contrast = 1.16f;
+        g_settings.exposure = 1.05f; g_settings.waterStrength = 1.0f;
     } else if (adreno610) {
-        g_settings.strength = 0.76f; g_settings.bloom = 0.10f;
-        g_settings.saturation = 1.20f; g_settings.contrast = 1.13f;
-        g_settings.exposure = 1.04f; g_settings.waterStrength = 1.0f;
+        g_settings.strength = 0.96f; g_settings.bloom = 0.16f;
+        g_settings.saturation = 1.34f; g_settings.contrast = 1.22f;
+        g_settings.exposure = 1.08f; g_settings.waterStrength = 1.0f;
     } else {
-        g_settings.strength = 0.68f; g_settings.bloom = 0.07f;
-        g_settings.saturation = 1.15f; g_settings.contrast = 1.10f;
-        g_settings.exposure = 1.03f; g_settings.waterStrength = 1.0f;
+        g_settings.strength = 0.90f; g_settings.bloom = 0.12f;
+        g_settings.saturation = 1.28f; g_settings.contrast = 1.18f;
+        g_settings.exposure = 1.06f; g_settings.waterStrength = 1.0f;
     }
     LoadConfig();
     FLog("AcroENB: GPU=%s RAM=%llu MB strength=%.2f bloom=%.3f",
@@ -5542,6 +5542,8 @@ void Render() {
     glGetIntegerv(GL_VIEWPORT, viewport);
     const GLint width = viewport[2], height = viewport[3];
     if (width < 16 || height < 16) return;
+    if ((++g_logFrames % 300u) == 1u)
+        FLog("AcroENB: render pass aktif, viewport=%dx%d", width, height);
     GLint oldProgram = 0, oldActiveTexture = GL_TEXTURE0, oldTexture0 = 0;
     GLint oldArrayBuffer = 0, oldDepthMask = GL_TRUE;
     glGetIntegerv(GL_CURRENT_PROGRAM, &oldProgram);
@@ -5620,15 +5622,15 @@ with open(p, 'w', encoding='utf-8', newline='') as f:
 # Salin ke Android/data/com.samp.mobile/files/SAMP/enb_android.ini untuk override.
 enabled=1
 # strength: 0.0 - 1.0
-strength=0.72
+strength=0.92
 # bloom: 0.0 - 0.25
-bloom=0.085
+bloom=0.14
 # saturation: 0.0 - 2.0
-saturation=1.18
+saturation=1.30
 # contrast: 0.5 - 1.8
-contrast=1.12
+contrast=1.20
 # exposure: 0.5 - 1.8
-exposure=1.04
+exposure=1.07
 # water_strength: 0.0 - 1.0 (screen-space prototype)
 water_strength=1.0
 ''')
