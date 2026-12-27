@@ -5268,3 +5268,30 @@ else:
     wr(p, s)
     print('OK  v4.34: open.mp official-client field ditambahkan ke RPC_ClientJoin')
 
+
+# ============================================================================================
+# BAGIAN 73 (v4.35): diagnostik penyebab disconnect / kompatibilitas server
+#  - Catat versi/protokol saat server menerima koneksi dan client mulai JOIN.
+#  - Bedakan server menutup koneksi (ID_DISCONNECTION_NOTIFICATION) dengan koneksi hilang.
+#  - Pertahankan diagnostik RPC tak dikenal + HEX dari bagian 71; tidak membuat balasan palsu.
+#  - Log hanya ke samp_log/FLog, tidak mengubah paket jaringan atau perilaku koneksi.
+# ============================================================================================
+p = S + '/net/netgame.cpp'
+s = rd(p)
+s = patch_keep(s,
+    r'(void CNetGame::Packet_DisconnectionNotification\(Packet \*pkt\)\s*\{\s*)',
+    lambda m: m.group(1) + '''\tFLog("[DIAG][DISCONNECT] type=ID_DISCONNECTION_NOTIFICATION bytes=%u state=%d tick=%u",
+\t\tpkt ? pkt->length : 0, (int)GetGameState(), GetTickCount());
+''', 'diag server disconnect')
+s = patch_keep(s,
+    r'(void CNetGame::Packet_ConnectionLost\(Packet \*pkt\)\s*\{\s*)',
+    lambda m: m.group(1) + '''\tFLog("[DIAG][DISCONNECT] type=ID_CONNECTION_LOST bytes=%u state=%d tick=%u",
+\t\tpkt ? pkt->length : 0, (int)GetGameState(), GetTickCount());
+''', 'diag connection lost')
+s = patch_keep(s,
+    r'(void CNetGame::Packet_ConnectionSucceeded\(Packet \*pkt\)\s*\{.*?bsSuccAuth\.Read\(uiChallenge\);\s*uiChallenge \^= iVersion;\s*)',
+    lambda m: m.group(1) + '''\n\tFLog("[DIAG][JOIN] accepted protocol=%d client_version=%s tick=%u",
+\t\tiVersion, (pSettings ? pSettings->Get().szVersion : SAMP_VERSION), GetTickCount());
+''', 'diag join accepted')
+wr(p, s)
+print('OK v4.35: join + disconnect diagnostics (no network behavior changes)')
