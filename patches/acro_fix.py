@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.36'
+VERSI = 'v4.37'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -5528,3 +5528,36 @@ r"""	CPlayerPool* pPlayerPool = GetPlayerPool();
 		pRemotePlayer->StoreBulletFullSyncData(&btSync);""", 'pending bullet catat')
 wr(p, s)
 print('OK  v4.36: damage cadangan PC -> Android')
+
+# ============================================================================================
+# BAGIAN 76 (v4.37): PlayerPlaySound (RPC 16) tidak pernah dimainkan.
+#  Penyebab: handler ScrPlayerPlaySound hanya membaca data lalu kosong (komentar sub_100A1B90, tidak ada panggilan).
+#  Server yang memakai PlayerPlaySound (mis. musik "Bike and Boat School Level Results" di UIF) jadi hening di Android.
+#  Perbaikan: log "SUARA: ..." lalu mainkan. Posisi 0,0,0 = frontend (tanpa posisi) lewat
+#  CAudioEngine::ReportFrontendAudioEvent bila simbolnya ada; bila tidak, pakai opcode play_sound di posisi pemain.
+# ============================================================================================
+p = S + '/net/scriptrpc.cpp'
+s = rd(p)
+s = patch(s, r'\t// sub_100A1B90\(pGame->field_0, a2, a3, a4, a5\);\n',
+r"""	FLog("SUARA: PlayerPlaySound id=%d pos=%.1f,%.1f,%.1f", iSound, fX, fY, fZ);
+	if (!pGame || !pGame->FindPlayerPed() || !pGame->FindPlayerPed()->m_pPed) return;
+	if (fX == 0.0f && fY == 0.0f && fZ == 0.0f)
+	{
+		static auto fe = (void (*)(void*, int, float, float))dlsym(dlopen("libGTASA.so", RTLD_NOW | RTLD_NOLOAD), "_ZN12CAudioEngine24ReportFrontendAudioEventEiff");
+		static void* eng = dlsym(dlopen("libGTASA.so", RTLD_NOW | RTLD_NOLOAD), "AudioEngine");
+		FLog("SUARA: frontend fungsi=%p engine=%p", (void*)fe, eng);
+		if (fe && eng)
+		{
+			fe(eng, iSound, 0.0f, 1.0f);
+			return;
+		}
+		RwMatrix m = pGame->FindPlayerPed()->m_pPed->GetMatrix().ToRwMatrix();
+		pGame->PlaySound(iSound, m.pos.x, m.pos.y, m.pos.z);
+		return;
+	}
+	pGame->PlaySound(iSound, fX, fY, fZ);
+""", 'PlayerPlaySound dimainkan')
+s = patch(s, r'#include "\.\./audiostream\.h"\n', '#include "../audiostream.h"\n#include <dlfcn.h>\n', 'include dlfcn')
+wr(p, s)
+
+print('OK  v4.37: PlayerPlaySound dimainkan + log SUARA')
