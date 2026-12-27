@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.33'
+VERSI = 'v4.35'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -5245,53 +5245,194 @@ s = patch(s, r'FLog\("RPC masuk id=%u terdaftar=%d \(kemungkinan mod kendaraan r
 wr(p, s)
 print('OK  v4.33: hex dump RPC tak dikenal')
 
-# ============================================================================================
-# BAGIAN 72 (v4.34): open.mp official-client identification
-#  - Tambahkan field UINT32 setelah VersionString pada RPC_ClientJoin.
-#  - open.mp membaca keberadaan field ini sebagai IsUsingOfficialClient dan nilainya sebagai OmpVersion.
-#  - Nilai 0 menjaga agar client tidak mengaku memakai launcher open.mp; yang ditandai adalah field-nya.
-#  - Tidak mengubah iVersion/byteMod/version string: pilihan 0.3.7, R5, dan 0.3.DL tetap mengikuti bagian versi.
-# ============================================================================================
-p = S + '/net/netgame.cpp'
+# BAGIAN 72 (v4.34): lampu belakang nyala terus, log gaya bertarung (crash tinju 0.3.DL), alasan gagal unduh audio
+p = S + '/game/Entity/CVehicleGTA.cpp'
 s = rd(p)
-if 'ACRO_OPENMP_OFFICIAL_CLIENT_FIELD_V1' in s:
-    print('SKIP  v4.34: field official-client sudah terpasang')
-else:
-    s = patch_keep(
-        s,
-        r'(else\s+bsSend\.Write\(SAMP_VERSION, byteClientVerLen\);\s*)(\n\s*Network::OnRaknetRpc\(RPC_ClientJoin, bsSend\);)',
-        lambda m: m.group(1) + '\n'
-                  '    // ACRO_OPENMP_OFFICIAL_CLIENT_FIELD_V1: open.mp PlayerConnect extension.\n'
-                  '    // Field presence marks IsPlayerUsingOfficialClient; OmpVersion remains 0.\n'
-                  '    bsSend.Write((uint32_t)0);\n' + m.group(2),
-        'open.mp official-client field')
-    wr(p, s)
-    print('OK  v4.34: open.mp official-client field ditambahkan ke RPC_ClientJoin')
-
-
-# ============================================================================================
-# BAGIAN 73 (v4.35): diagnostik penyebab disconnect / kompatibilitas server
-#  - Catat versi/protokol saat server menerima koneksi dan client mulai JOIN.
-#  - Bedakan server menutup koneksi (ID_DISCONNECTION_NOTIFICATION) dengan koneksi hilang.
-#  - Pertahankan diagnostik RPC tak dikenal + HEX dari bagian 71; tidak membuat balasan palsu.
-#  - Log hanya ke samp_log/FLog, tidak mengubah paket jaringan atau perilaku koneksi.
-# ============================================================================================
-p = S + '/net/netgame.cpp'
-s = rd(p)
-s = patch_keep(s,
-    r'(void CNetGame::Packet_DisconnectionNotification\(Packet \*pkt\)\s*\{\s*)',
-    lambda m: m.group(1) + '''\tFLog("[DIAG][DISCONNECT] type=ID_DISCONNECTION_NOTIFICATION bytes=%u state=%d tick=%u",
-\t\tpkt ? pkt->length : 0, (int)GetGameState(), GetTickCount());
-''', 'diag server disconnect')
-s = patch_keep(s,
-    r'(void CNetGame::Packet_ConnectionLost\(Packet \*pkt\)\s*\{\s*)',
-    lambda m: m.group(1) + '''\tFLog("[DIAG][DISCONNECT] type=ID_CONNECTION_LOST bytes=%u state=%d tick=%u",
-\t\tpkt ? pkt->length : 0, (int)GetGameState(), GetTickCount());
-''', 'diag connection lost')
-s = patch_keep(s,
-    r'(void CNetGame::Packet_ConnectionSucceeded\(Packet \*pkt\)\s*\{.*?bsSuccAuth\.Read\(uiChallenge\);\s*uiChallenge \^= iVersion;\s*)',
-    lambda m: m.group(1) + '''\n\tFLog("[DIAG][JOIN] accepted protocol=%d client_version=%s tick=%u",
-\t\tiVersion, (pSettings ? pSettings->Get().szVersion : SAMP_VERSION), GetTickCount());
-''', 'diag join accepted')
+s = patch(s, r'void CVehicle__DoVehicleLights_hook\(CVehicleGTA\* thiz, CMatrix \*matVehicle, uint32 nLightFlags\)\s*\{.*?\n\}\n',
+'''void CVehicle__DoVehicleLights_hook(CVehicleGTA* thiz, CMatrix *matVehicle, uint32 nLightFlags)
+{
+    // mesin dipaksa hidup hanya bila lampu memang dinyalakan server; kalau tidak, lampu belakang ikut nyala terus.
+    // pedal rem kendaraan tanpa pengemudi diabaikan saat render lampu (game memberi nilai > 0 pada mobil parkir).
+    uint8_t old = thiz->m_nVehicleFlags.bEngineOn;
+    float oldBrake = thiz->m_fBreakPedal;
+    if (thiz->m_nVehicleFlags.bLightsOn) thiz->m_nVehicleFlags.bEngineOn = 1;
+    if (!thiz->pDriver) thiz->m_fBreakPedal = 0.0f;
+    CVehicle__DoVehicleLights(thiz, matVehicle, nLightFlags);
+    thiz->m_nVehicleFlags.bEngineOn = old;
+    thiz->m_fBreakPedal = oldBrake;
+}
+''', 'DoVehicleLights lampu belakang')
 wr(p, s)
-print('OK v4.35: join + disconnect diagnostics (no network behavior changes)')
+
+p = S + '/net/scriptrpc.cpp'
+s = rd(p)
+s = patch(s, r'(\tif \(pPlayerPed\) \{\n\t\tpPlayerPed->SetFightingStyle\(byteStyle\);)',
+'''	FLog("FIGHTSTYLE: pemain=%d gaya=%d", (int)PlayerID, (int)byteStyle);
+	if (!(byteStyle == 4 || byteStyle == 5 || byteStyle == 6 || byteStyle == 7 || byteStyle == 15 || byteStyle == 16))
+	{
+		FLog("FIGHTSTYLE: gaya %d tidak dikenal game, dipakai 4 (normal)", (int)byteStyle);
+		byteStyle = 4;
+	}
+	if (pPlayerPed) {
+		pPlayerPed->SetFightingStyle(byteStyle);''', 'fightstyle clamp')
+wr(p, s)
+
+p = S + '/net/remoteplayer.cpp'
+s = rd(p)
+s = patch(s, r'\t\tif \(byteFightingStyle != 4\) \{\n\t\t\tpPlayerPed->SetFightingStyle\(byteFightingStyle\);',
+'''		FLog("FIGHTSTYLE: spawn pemain=%d gaya=%d", (int)m_PlayerID, (int)byteFightingStyle);
+		if (byteFightingStyle != 4 && (byteFightingStyle == 5 || byteFightingStyle == 6 || byteFightingStyle == 7 || byteFightingStyle == 15 || byteFightingStyle == 16)) {
+			pPlayerPed->SetFightingStyle(byteFightingStyle);''', 'fightstyle spawn')
+wr(p, s)
+
+p = M + '/java/com/samp/mobile/game/SAMP.java'
+s = rd(p)
+s = patch(s, r'            if \(c == null \|\| c\.getResponseCode\(\) != 200\) return null;',
+          '            if (c == null) { acroLastErr = "koneksi null"; return null; }\n            if (c.getResponseCode() != 200) { acroLastErr = "HTTP " + c.getResponseCode(); return null; }', 'java err http')
+s = patch(s, r'        \} catch \(Throwable t\) \{\n            return null;\n        \} finally \{\n            if \(c != null\) c\.disconnect\(\);',
+          '        } catch (Throwable t) {\n            acroLastErr = String.valueOf(t);\n            return null;\n        } finally {\n            if (c != null) c.disconnect();', 'java err catch')
+s = patch(s, r'    public String acroFetch\(String urlStr\) \{',
+          '    public String acroLastErr = "";\n    public String acroGetErr() { return acroLastErr; }\n    public String acroFetch(String urlStr) {\n        acroLastErr = "";', 'java err field')
+s = patch(s, r'java\.io\.File f = new java\.io\.File\(getCacheDir\(\), "acro_stream\.mp3"\);',
+          'java.io.File f = new java.io.File(getCacheDir(), "acro_stream_" + (System.currentTimeMillis() % 100000) + ".mp3");', 'java file unik')
+wr(p, s)
+
+p = S + '/audiostream.cpp'
+s = rd(p)
+s = patch(s, r'\t\telse FLog\("Audio: unduh Java gagal \(stream langsung/terlalu besar/tidak terjangkau\)"\);',
+r'''		else
+		{
+			FLog("Audio: unduh Java gagal (stream langsung/terlalu besar/tidak terjangkau)");
+			acroLogJavaErr();
+		}''', 'audio log alasan')
+s = patch(s, r'(bool acroJavaFetch\()',
+r'''void acroLogJavaErr()
+{
+	JNIEnv* env = nullptr; bool attached = false;
+	if (javaVM->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK) { if (javaVM->AttachCurrentThread(&env, nullptr) != JNI_OK) return; attached = true; }
+	jclass cls = env->GetObjectClass(pJavaWrapper->activity);
+	jmethodID mid = cls ? env->GetMethodID(cls, "acroGetErr", "()Ljava/lang/String;") : nullptr;
+	if (mid)
+	{
+		jstring r = (jstring)env->CallObjectMethod(pJavaWrapper->activity, mid);
+		if (env->ExceptionCheck()) { env->ExceptionClear(); r = nullptr; }
+		if (r) { const char* c = env->GetStringUTFChars(r, 0); FLog("Audio: alasan gagal unduh Java: %s", c); env->ReleaseStringUTFChars(r, c); env->DeleteLocalRef(r); }
+	}
+	else if (env->ExceptionCheck()) env->ExceptionClear();
+	if (cls) env->DeleteLocalRef(cls);
+	if (attached) javaVM->DetachCurrentThread();
+}
+
+bool acroJavaFetch(''', 'audio func err')
+wr(p, s)
+print('OK  v4.34: lampu belakang, fightstyle, alasan unduh audio')
+
+# BAGIAN 73 (v4.34): versi di layar loading (pojok kanan atas) mengikuti versi patch.
+# VERSI 'v4.34' -> versionName '0.4.34' ; versionCode = 1000 + nomor build supaya selalu naik di atas 105 lama.
+_vn = '0.' + VERSI.lstrip('v')
+_vc = 1000 + int(VERSI.split('.')[-1])
+p = 'app/build.gradle'
+s = rd(p)
+s = patch(s, r'versionName "[^"]*"', 'versionName "%s"' % _vn, 'versionName')
+s = patch(s, r'versionCode \d+', 'versionCode %d' % _vc, 'versionCode')
+wr(p, s)
+print('OK  versi layar loading: %s (kode %d)' % (_vn, _vc))
+
+# BAGIAN 74 (v4.35): lampu belakang (tekstur menyala hanya bila benar-benar menyala), gembok textdraw, plat nomor dari server
+# 74a. DoTailLightEffect versi sendiri selalu mengembalikan true -> tekstur lampu belakang selalu "menyala" saat mobil dikemudikan.
+#      Kembalikan true hanya bila lampu/rem/mundur memang aktif.
+p = S + '/game/Entity/CVehicleGTA.cpp'
+s = rd(p)
+s = patch(s, r'    uint8_t alpha = \(thisVehicle->m_fBreakPedal > 0\) \? 200 : 96;\n    if \(thisVehicle->GetLightsStatus\(\) \|\| \(thisVehicle->m_fBreakPedal > 0 && thisVehicle->pDriver\)\) \{',
+          '    bool acroLit = false;\n    uint8_t alpha = (thisVehicle->m_fBreakPedal > 0) ? 200 : 96;\n    if (thisVehicle->GetLightsStatus() || (thisVehicle->m_fBreakPedal > 0 && thisVehicle->pDriver)) {\n        acroLit = true;', 'taillight lit 1')
+s = patch(s, r'(m_pHandlingData->m_transmissionData\.m_fCurrentSpeed < -0\.01\) \{)',
+          r'\1 acroLit = true;' if False else 'm_pHandlingData->m_transmissionData.m_fCurrentSpeed < -0.01) {\n        acroLit = true;', 'taillight lit 2')
+s = patch(s, r'    \}\n    return true;\n\}\n\nvoid CVehicleGTA::InjectHooks\(\) \{', '    }\n    return acroLit;\n}\n\nvoid CVehicleGTA::InjectHooks() {', 'taillight lit 3')
+
+# 74c. plat nomor kustom dari server (RPC SetVehicleNumberPlate) menggantikan plat acak game
+s = patch(s, r'void CVehicleGTA::InjectHooks\(\) \{',
+r"""#include <dlfcn.h>
+#include <unordered_map>
+#include <string>
+#include "main.h"
+#include "game/game.h"
+#include "net/netgame.h"
+#include "net/vehiclepool.h"
+extern CNetGame* pNetGame;
+
+static RpMaterial* g_acroPlateMat = nullptr;
+static RwTexture*  g_acroPlateOld = nullptr;
+static std::unordered_map<const void*, VEHICLEID> g_acroPlateIds;
+static std::unordered_map<std::string, RwTexture*> g_acroPlateTex;
+
+static CVehicle* AcroFindSampVehicle(CVehicleGTA* thiz)
+{
+    CVehiclePool* pool = (pNetGame ? pNetGame->GetVehiclePool() : nullptr);
+    if (!pool) return nullptr;
+    auto it = g_acroPlateIds.find(thiz);
+    if (it != g_acroPlateIds.end())
+    {
+        CVehicle* v = pool->GetAt(it->second);
+        if (v && v->m_pVehicle == thiz) return v;
+    }
+    for (int i = 0; i < MAX_VEHICLES; i++)
+    {
+        CVehicle* v = pool->GetAt(i);
+        if (v && v->m_pVehicle == thiz) { g_acroPlateIds[thiz] = (VEHICLEID)i; return v; }
+    }
+    return nullptr;
+}
+
+void CAutomobile__CustomCarPlate_Before_hook(CVehicleGTA* thiz, CVehicleModelInfo* mi)
+{
+    g_acroPlateMat = nullptr;
+    if (!thiz || !mi || !mi->m_pPlateMaterial) return;
+    CVehicle* v = AcroFindSampVehicle(thiz);
+    if (!v || !v->m_szPlateText[0]) return;
+
+    std::string key(v->m_szPlateText);
+    key += (char)('A' + (mi->m_nPlateType & 15));
+    RwTexture* tex = nullptr;
+    auto it = g_acroPlateTex.find(key);
+    if (it != g_acroPlateTex.end()) tex = it->second;
+    else
+    {
+        static auto fn = (RwTexture* (*)(char*, unsigned char))dlsym(dlopen("libGTASA.so", RTLD_NOW | RTLD_NOLOAD), "_ZN17CCustomCarPlateMgr18CreatePlateTextureEPch");
+        if (fn)
+        {
+            char buf[9]; memset(buf, ' ', 8); buf[8] = 0;
+            size_t n = strlen(v->m_szPlateText); if (n > 8) n = 8;
+            memcpy(buf, v->m_szPlateText, n);
+            tex = fn(buf, mi->m_nPlateType);
+        }
+        FLog("PLAT: teks='%s' tipe=%d tekstur=%p fungsi=%p", v->m_szPlateText, (int)mi->m_nPlateType, (void*)tex, (void*)fn);
+        g_acroPlateTex[key] = tex; // simpan juga hasil null supaya tidak dicoba terus
+    }
+    if (!tex) return;
+    g_acroPlateMat = mi->m_pPlateMaterial;
+    g_acroPlateOld = g_acroPlateMat->texture;
+    g_acroPlateMat->texture = tex;
+}
+
+void CAutomobile__CustomCarPlate_After_hook(CVehicleGTA* thiz, CVehicleModelInfo* mi)
+{
+    if (g_acroPlateMat) { g_acroPlateMat->texture = g_acroPlateOld; g_acroPlateMat = nullptr; }
+}
+
+void CVehicleGTA::InjectHooks() {
+    CHook::Redirect("_ZN11CAutomobile35CustomCarPlate_BeforeRenderingStartEP17CVehicleModelInfo", &CAutomobile__CustomCarPlate_Before_hook);
+    CHook::Redirect("_ZN11CAutomobile33CustomCarPlate_AfterRenderingStopEP17CVehicleModelInfo", &CAutomobile__CustomCarPlate_After_hook);""", 'plat hook')
+wr(p, s)
+
+# RET lama untuk dua fungsi plat harus dihapus, kalau tidak hook di atas ditimpa
+p = S + '/game/patches.cpp'
+s = rd(p)
+s = patch(s, r'    CHook::RET\("_ZN11CAutomobile35CustomCarPlate_BeforeRenderingStartEP17CVehicleModelInfo"\);[^\n]*\n    CHook::RET\("_ZN11CAutomobile33CustomCarPlate_AfterRenderingStopEP17CVehicleModelInfo"\);[^\n]*\n', '', 'plat hapus RET')
+wr(p, s)
+
+# 74b. gembok semua saat textdraw ditampilkan ulang: tekstur dilepas DUA kali (destruktor + DestroyTextDrawTexture) padahal refCount hanya naik sekali
+p = S + '/game/textdraw.cpp'
+s = rd(p)
+s = patch(s, r'    if \(m_TextDrawData\.iTextureSlot != -1 && m_TextDrawData\.iTextureSlot != 0x0 && TextDrawTexture\[m_TextDrawData\.iTextureSlot\]\) RwTextureDestroy\(\(RwTexture\*\)TextDrawTexture\[m_TextDrawData\.iTextureSlot\]\);\n', '', 'textdraw double destroy')
+wr(p, s)
+print('OK  v4.35: lampu belakang, gembok textdraw, plat nomor server')
