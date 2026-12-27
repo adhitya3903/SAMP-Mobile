@@ -5247,8 +5247,8 @@ print('OK  v4.33: hex dump RPC tak dikenal')
 
 
 # ========================================================================
-# BAGIAN 72 (AcroENB): ENB-style post-process Android Native, GLES2 baseline.
-# Tidak mengganti renderer GTA/SA-MP, shader bawaan, pipeline kendaraan, atau water shader.
+# BAGIAN 72 (AcroENB): GLES2 post-process + prototipe water enhancement screen-space.
+# Water mask heuristik warna/posisi layar; bukan hook material air RenderWare yang sesungguhnya.
 # Efek dijalankan setelah RenderEffects() dan sebelum Render2dStuff()/HUD.
 # CMakeLists memakai GLOB_RECURSE, jadi AcroENB.cpp otomatis ikut build.
 p = S + '/game/AcroENB.h'
@@ -5284,6 +5284,7 @@ struct Settings {
     GLfloat saturation = 1.04f;
     GLfloat contrast = 1.025f;
     GLfloat exposure = 1.0f;
+    GLfloat waterStrength = 0.82f;
 };
 struct AttribState {
     GLint enabled = 0;
@@ -5304,6 +5305,8 @@ static GLint g_position = -1, g_texCoord = -1;
 static GLint g_scene = -1, g_texel = -1;
 static GLint g_strength = -1, g_bloom = -1;
 static GLint g_saturation = -1, g_contrast = -1, g_exposure = -1;
+static GLint g_waterStrength = -1, g_time = -1;
+static GLfloat g_timeValue = 0.0f;
 static GLint g_textureWidth = 0, g_textureHeight = 0;
 
 static const char* kVertexShader =
@@ -5320,6 +5323,8 @@ static const char* kFragmentShader =
     "uniform float uSaturation;\n"
     "uniform float uContrast;\n"
     "uniform float uExposure;\n"
+    "uniform float uWaterStrength;\n"
+    "uniform float uTime;\n"
     "varying vec2 vTexCoord;\n"
     "void main(){\n"
     " vec4 src=texture2D(uScene,vTexCoord);\n"
@@ -5335,6 +5340,14 @@ static const char* kFragmentShader =
     " b+=max(texture2D(uScene,vTexCoord-vec2(0.0,uTexel.y)).rgb-vec3(0.72),vec3(0.0));\n"
     " b*=0.25;\n"
     " vec3 outColor=mix(src.rgb,clamp(c,0.0,1.0),uStrength)+b*uBloom;\n"
+    " float blueDiff=src.b-max(src.r,src.g);\n"
+    " float lum=dot(src.rgb,vec3(0.2126,0.7152,0.0722));\n"
+    " float waterMask=smoothstep(0.025,0.105,blueDiff)*(1.0-smoothstep(0.34,0.58,lum))*(1.0-smoothstep(0.56,0.70,vTexCoord.y));\n"
+    " float waveA=sin(vTexCoord.x*190.0+vTexCoord.y*57.0+uTime*1.8);\n"
+    " float waveB=sin(vTexCoord.x*83.0-vTexCoord.y*121.0-uTime*1.15);\n"
+    " float ripple=pow(max(0.0,waveA*0.55+waveB*0.45),15.0);\n"
+    " vec3 waterColor=mix(src.rgb,vec3(0.012,0.22,0.31),0.38)+vec3(0.10,0.19,0.23)*ripple;\n"
+    " outColor=mix(outColor,waterColor,waterMask*uWaterStrength);\n"
     " gl_FragColor=vec4(clamp(outColor,0.0,1.0),src.a);\n"
     "}\n";
 
@@ -5459,6 +5472,8 @@ static bool Initialise() {
     g_saturation = glGetUniformLocation(g_program, "uSaturation");
     g_contrast = glGetUniformLocation(g_program, "uContrast");
     g_exposure = glGetUniformLocation(g_program, "uExposure");
+    g_waterStrength = glGetUniformLocation(g_program, "uWaterStrength");
+    g_time = glGetUniformLocation(g_program, "uTime");
     static const GLfloat quad[] = {
         -1.0f,-1.0f,0.0f,0.0f, 1.0f,-1.0f,1.0f,0.0f,
         -1.0f, 1.0f,0.0f,1.0f, 1.0f, 1.0f,1.0f,1.0f
@@ -5549,6 +5564,9 @@ void Render() {
     glUniform1f(g_saturation, g_settings.saturation);
     glUniform1f(g_contrast, g_settings.contrast);
     glUniform1f(g_exposure, g_settings.exposure);
+    g_timeValue += 0.016f;
+    glUniform1f(g_waterStrength, g_settings.waterStrength);
+    glUniform1f(g_time, g_timeValue);
     glBindBuffer(GL_ARRAY_BUFFER, g_quadVbo);
     glEnableVertexAttribArray((GLuint)g_position);
     glEnableVertexAttribArray((GLuint)g_texCoord);
@@ -5597,6 +5615,8 @@ saturation=1.04
 contrast=1.025
 # exposure: 0.5 - 1.8
 exposure=1.0
+# water_strength: 0.0 - 1.0 (screen-space prototype)
+water_strength=0.82
 ''')
 print('OK  AcroENB: modul GLES2 + hook pasca-efek + preset')
 print('SELESAI: patch AcroFix + AcroENB Android')
