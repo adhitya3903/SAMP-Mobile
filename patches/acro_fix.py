@@ -5247,9 +5247,8 @@ print('OK  v4.33: hex dump RPC tak dikenal')
 
 
 # ========================================================================
-# BAGIAN 72 (AcroENB): GLES2 post-process kuat + screen-space water prototype.
-# Efek air memakai deteksi warna/luminance, bukan hook material air RenderWare.
-# Efek dijalankan setelah RenderEffects() dan sebelum Render2dStuff()/HUD.
+# BAGIAN 72 (AcroENB): GLES2 post-process pada framebuffer utama setelah alt-target flush.
+# Efek air masih screen-space; bukan hook material air RenderWare.
 # CMakeLists memakai GLOB_RECURSE, jadi AcroENB.cpp otomatis ikut build.
 p = S + '/game/AcroENB.h'
 with open(p, 'w', encoding='latin-1', newline='') as f:
@@ -5393,8 +5392,6 @@ static void LoadConfig() {
             g_settings.contrast = Clamp(value, 0.5f, 1.8f);
         else if (std::sscanf(line, "exposure=%f", &value) == 1)
             g_settings.exposure = Clamp(value, 0.5f, 1.8f);
-        else if (std::sscanf(line, "water_strength=%f", &value) == 1)
-            g_settings.waterStrength = Clamp(value, 0.0f, 1.0f);
         else if (std::sscanf(line, "water_strength=%f", &value) == 1)
             g_settings.waterStrength = Clamp(value, 0.0f, 1.0f);
     }
@@ -5611,10 +5608,10 @@ s = rd(p)
 s = patch(s, r'#include "game/Widgets/WidgetGta\.h"',
           '#include "game/Widgets/WidgetGta.h"\n#include "AcroENB.h"',
           'AcroENB include')
-s = patch(s, r'//DebugModules::Render3D\(\);\s*\n\}',
-          '//DebugModules::Render3D();\n'
-          '    AcroENB::Render(); // ENB Android: post-process sebelum HUD 2D\n}',
-          'AcroENB render hook')
+s = patch(s,
+          r'(CHook::CallFunction<void>\(g_libGTASA \+ \(VER_x32 \? 0x001BC20C \+ 1 : 0x24F5B8\)\); // emu_FlushAltRenderTarget\(\))',
+          r'\1\n    AcroENB::Render(); // AcroENB: setelah scene target di-flush, sebelum HUD',
+          'AcroENB render hook setelah flush')
 wr(p, s)
 
 p = 'patches/enb_android_default.ini'
