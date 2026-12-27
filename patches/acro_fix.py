@@ -1839,7 +1839,7 @@ wr(p, s)
 print('OK  damage PC->Android: TakeDamage sekarang terkirim saat pemain lain mengenai pemain lokal')
 
 # ===== BAGIAN 20: crash SIGBUS 32-bit (ReadVector ke field struct packed), loop reload, penanda versi =====
-VERSI = 'v4.32'
+VERSI = 'v4.33'
 
 # 20a. SIGBUS Redmi 6A: ReadVector(float&,float&,float&) dipanggil dengan referensi ke field struct #pragma pack(1)
 #      (vecMoveSpeed). Alamat field bisa tidak sejajar 4-byte, dan instruksi vstr di ARM32 mati (SIGBUS) bila begitu.
@@ -5166,3 +5166,81 @@ r'''bsData.Read((char*)&btSync, sizeof(BULLET_SYNC_DATA));
 	}''', 'log bullet')
 wr(p, s)
 print('OK  v4.32: pedal rem remote setelah ProcessControl + log LAMPU/BULLET')
+
+
+# ============================================================================================
+# BAGIAN 69 (v4.32): simbol Webdings jadi huruf biasa + ikon textdraw jadi gembok semua + crash saat turun mobil
+#  a) scriptrpc.cpp (RPC material objek jenis 2): nama font dibaca tanpa '\0' penutup -> log 'Webdings7???',
+#     'Wingdings,?', 'Arialngs' -> font simbol tak dikenali -> tampil 'a','b','n'. Beri penutup.
+#  b) textdraw.cpp LoadFromTxdSlot: 'RwTexture* tex;' TIDAK diinisialisasi -> untuk slot texdb (samp, mobile, ...)
+#     mengembalikan pointer sampah = tekstur acak (semua jadi gembok) dan ~CTextDraw memanggil RwTextureDestroy pada
+#     pointer sampah (kandidat crash saat textdraw/kendaraan dilepas).
+# ============================================================================================
+p = S + '/net/scriptrpc.cpp'
+s = rd(p)
+s = patch(s, r'bsData\.Read\(fontname, byteLength\);', 'bsData.Read(fontname, byteLength);\n\t\tfontname[byteLength] = \'\\0\';', 'fontname terminator')
+wr(p, s)
+p = S + '/game/textdraw.cpp'
+s = rd(p)
+s = patch(s, r'RwTexture\* tex;\s*if \(strncmp\(szSlot, "none", 5u\)\)', 'RwTexture* tex = nullptr;\n    if (strncmp(szSlot, "none", 5u))', 'tex init')
+wr(p, s)
+print('OK  v4.32: font name terminator + RwTexture* tex = nullptr')
+
+# BAGIAN 70 (v4.33): crash SIGSEGV di CObjectPool::LookupGtaPtr (render) saat login server dgn ~1000 objek
+#  - ID objek dari server tidak dicek batas (>=1000 menulis di luar array), GetAt off-by-one
+#  - map menyimpan pointer CObject mentah -> bisa dangling; sekarang simpan index & divalidasi
+p = S + '/net/objectpool.h'
+s = rd(p)
+s = patch(s, r'std::unordered_map<const void\*, CObject\*> m_GtaMap;', 'std::unordered_map<const void*, unsigned short> m_GtaMap;', 'objpool map idx')
+s = patch(s, r'if \(ObjectID <= MAX_OBJECTS && m_bObjectSlotState\[ObjectID\]\)', 'if (ObjectID < MAX_OBJECTS && m_bObjectSlotState[ObjectID])', 'objpool GetAt batas')
+wr(p, s)
+
+p = S + '/net/objectpool.cpp'
+s = rd(p)
+s = patch(s, r'bool CObjectPool::New\(OBJECTID ObjectID, int iModel, CVector vecPos, CVector vecRot, float fDrawDistance\)\s*\{\s*m_bMapDirty = true;',
+ 'bool CObjectPool::New(OBJECTID ObjectID, int iModel, CVector vecPos, CVector vecRot, float fDrawDistance)\n{\n\tif (ObjectID >= MAX_OBJECTS) return false;\n\tm_bMapDirty = true;', 'objpool New batas')
+s = patch(s, r'	m_pObjects\[ObjectID\] = pGame->NewObject\(iModel, vecPos, vecRot, fDrawDistance\);\s*if \(!m_pObjects\[ObjectID\]\) return false;',
+ '	m_pObjects[ObjectID] = pGame->NewObject(iModel, vecPos, vecRot, fDrawDistance);\n\tif (!m_pObjects[ObjectID]) { m_bObjectSlotState[ObjectID] = false; return false; }', 'objpool New gagal')
+s = patch(s, r'CObject\* CObjectPool::LookupGtaPtr\(const void\* p\)\s*\{.*?\n\}\n',
+'''CObject* CObjectPool::LookupGtaPtr(const void* p)
+{
+	if (!p) return nullptr;
+	if (m_bMapDirty)
+	{
+		m_GtaMap.clear();
+		for (OBJECTID i = 0; i < MAX_OBJECTS; i++)
+			if (m_bObjectSlotState[i] && m_pObjects[i] && m_pObjects[i]->m_pEntity)
+				m_GtaMap[(const void*)m_pObjects[i]->m_pEntity] = (unsigned short)i;
+		m_bMapDirty = false;
+	}
+	auto it = m_GtaMap.find(p);
+	if (it == m_GtaMap.end()) return nullptr;
+	unsigned short idx = it->second;
+	if (idx >= MAX_OBJECTS || !m_bObjectSlotState[idx] || !m_pObjects[idx] ||
+		(const void*)m_pObjects[idx]->m_pEntity != p)
+	{
+		m_bMapDirty = true; // entri basi, bangun ulang di panggilan berikut
+		return nullptr;
+	}
+	return m_pObjects[idx];
+}
+''', 'objpool Lookup aman')
+wr(p, s)
+print('OK  v4.33: objectpool batas ID + lookup tervalidasi')
+
+# BAGIAN 71 (v4.33): hex dump RPC yang belum dikenal (cari cara server UIF kirim audio stream)
+p = S + '/vendor/raknet/RakPeer.cpp'
+s = rd(p)
+s = patch(s, r'FLog\("RPC masuk id=%u terdaftar=%d \(kemungkinan mod kendaraan runtime\)", idChk, rpcIndex != UNDEFINED_RPC_INDEX \? 1 : 0\);',
+ '''FLog("RPC masuk id=%u terdaftar=%d (kemungkinan mod kendaraan runtime)", idChk, rpcIndex != UNDEFINED_RPC_INDEX ? 1 : 0);
+				{
+					char acroHex[3 * 64 + 8]; int acroN = length < 64 ? length : 64; int acroP = 0;
+					for (int hi = 0; hi < acroN; hi++) acroP += snprintf(acroHex + acroP, 4, "%02X ", (unsigned char)data[hi]);
+					acroHex[acroP] = 0;
+					char acroTxt[65]; int acroT = 0;
+					for (int hi = 0; hi < acroN && acroT < 64; hi++) acroTxt[acroT++] = (data[hi] >= 32 && data[hi] < 127) ? data[hi] : '.';
+					acroTxt[acroT] = 0;
+					FLog("RPC HEX id=%u panjang=%d: %s | %s", idChk, length, acroHex, acroTxt);
+				}''', 'rpc hex dump')
+wr(p, s)
+print('OK  v4.33: hex dump RPC tak dikenal')
