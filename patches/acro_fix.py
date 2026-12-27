@@ -5342,11 +5342,16 @@ static const char* kFragmentShader =
     " vec3 outColor=mix(src.rgb,clamp(c,0.0,1.0),uStrength)+b*uBloom;\n"
     " float blueDiff=src.b-max(src.r,src.g);\n"
     " float lum=dot(src.rgb,vec3(0.2126,0.7152,0.0722));\n"
-    " float waterMask=smoothstep(0.012,0.075,blueDiff)*(1.0-smoothstep(0.18,0.48,lum))*(1.0-smoothstep(0.52,0.78,vTexCoord.y));\n"
-    " float waveA=sin(vTexCoord.x*245.0+vTexCoord.y*73.0+uTime*2.7);\n"
-    " float waveB=sin(vTexCoord.x*117.0-vTexCoord.y*161.0-uTime*1.9);\n"
-    " float ripple=pow(abs(waveA*0.58+waveB*0.42),18.0);\n"
-    " vec3 waterColor=mix(src.rgb,vec3(0.008,0.24,0.38),0.58)+vec3(0.18,0.30,0.34)*ripple;\n"
+    " float chroma=max(max(src.r,src.g),src.b)-min(min(src.r,src.g),src.b);\n"
+    " float waterHue=smoothstep(-0.035,0.035,blueDiff);\n"
+    " float waterDark=1.0-smoothstep(0.22,0.68,lum);\n"
+    " float waterLowChroma=1.0-smoothstep(0.12,0.42,chroma);\n"
+    " float waterBand=1.0-smoothstep(0.43,0.72,vTexCoord.y);\n"
+    " float waterMask=clamp(waterHue*0.65+waterLowChroma*0.35,0.0,1.0)*waterDark*waterBand;\n"
+    " float waveA=sin(vTexCoord.x*310.0+vTexCoord.y*91.0+uTime*3.8);\n"
+    " float waveB=sin(vTexCoord.x*147.0-vTexCoord.y*191.0-uTime*2.6);\n"
+    " float ripple=pow(max(0.0,waveA*0.52+waveB*0.48),10.0);\n"
+    " vec3 waterColor=mix(src.rgb,vec3(0.004,0.27,0.48),0.72)+vec3(0.22,0.36,0.42)*ripple;\n"
     " outColor=mix(outColor,waterColor,clamp(waterMask*uWaterStrength,0.0,1.0));\n"
     " float sceneLum=dot(outColor,vec3(0.2126,0.7152,0.0722));\n"
     " outColor+=vec3(0.055,0.030,0.005)*smoothstep(0.42,0.92,sceneLum);\n"
@@ -5388,6 +5393,8 @@ static void LoadConfig() {
             g_settings.contrast = Clamp(value, 0.5f, 1.8f);
         else if (std::sscanf(line, "exposure=%f", &value) == 1)
             g_settings.exposure = Clamp(value, 0.5f, 1.8f);
+        else if (std::sscanf(line, "water_strength=%f", &value) == 1)
+            g_settings.waterStrength = Clamp(value, 0.0f, 1.0f);
         else if (std::sscanf(line, "water_strength=%f", &value) == 1)
             g_settings.waterStrength = Clamp(value, 0.0f, 1.0f);
     }
