@@ -5244,3 +5244,359 @@ s = patch(s, r'FLog\("RPC masuk id=%u terdaftar=%d \(kemungkinan mod kendaraan r
 				}''', 'rpc hex dump')
 wr(p, s)
 print('OK  v4.33: hex dump RPC tak dikenal')
+
+
+# ========================================================================
+# BAGIAN 72 (AcroENB): ENB-style post-process Android Native, GLES2 baseline.
+# Tidak mengganti renderer GTA/SA-MP, shader bawaan, pipeline kendaraan, atau water shader.
+# Efek dijalankan setelah RenderEffects() dan sebelum Render2dStuff()/HUD.
+# CMakeLists memakai GLOB_RECURSE, jadi AcroENB.cpp otomatis ikut build.
+p = S + '/game/AcroENB.h'
+with open(p, 'w', encoding='latin-1', newline='') as f:
+    f.write('''#pragma once
+
+namespace AcroENB {
+    // Dipanggil sekali per frame setelah efek dunia, sebelum HUD 2D.
+    void Render();
+}
+''')
+
+p = S + '/game/AcroENB.cpp'
+with open(p, 'w', encoding='latin-1', newline='') as f:
+    f.write(r'''#include "AcroENB.h"
+
+#include "../main.h"
+#include <GLES2/gl2.h>
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <unistd.h>
+
+namespace AcroENB {
+namespace {
+struct Settings {
+    bool enabled = true;
+    GLfloat strength = 0.30f;
+    GLfloat bloom = 0.025f;
+    GLfloat saturation = 1.04f;
+    GLfloat contrast = 1.025f;
+    GLfloat exposure = 1.0f;
+};
+struct AttribState {
+    GLint enabled = 0;
+    GLint size = 4;
+    GLint type = GL_FLOAT;
+    GLint normalized = GL_FALSE;
+    GLint stride = 0;
+    GLint buffer = 0;
+    void* pointer = nullptr;
+};
+static Settings g_settings;
+static bool g_initialized = false;
+static bool g_failed = false;
+static GLuint g_program = 0;
+static GLuint g_sceneTexture = 0;
+static GLuint g_quadVbo = 0;
+static GLint g_position = -1, g_texCoord = -1;
+static GLint g_scene = -1, g_texel = -1;
+static GLint g_strength = -1, g_bloom = -1;
+static GLint g_saturation = -1, g_contrast = -1, g_exposure = -1;
+static GLint g_textureWidth = 0, g_textureHeight = 0;
+
+static const char* kVertexShader =
+    "attribute vec2 aPosition;\n"
+    "attribute vec2 aTexCoord;\n"
+    "varying vec2 vTexCoord;\n"
+    "void main(){ gl_Position=vec4(aPosition,0.0,1.0); vTexCoord=aTexCoord; }\n";
+static const char* kFragmentShader =
+    "precision mediump float;\n"
+    "uniform sampler2D uScene;\n"
+    "uniform vec2 uTexel;\n"
+    "uniform float uStrength;\n"
+    "uniform float uBloom;\n"
+    "uniform float uSaturation;\n"
+    "uniform float uContrast;\n"
+    "uniform float uExposure;\n"
+    "varying vec2 vTexCoord;\n"
+    "void main(){\n"
+    " vec4 src=texture2D(uScene,vTexCoord);\n"
+    " vec3 c=max(src.rgb*uExposure,vec3(0.0));\n"
+    " c=(c-vec3(0.5))*uContrast+vec3(0.5);\n"
+    " float l=dot(c,vec3(0.2126,0.7152,0.0722));\n"
+    " c=mix(vec3(l),c,uSaturation);\n"
+    " c=pow(max(c,vec3(0.0)),vec3(0.96));\n"
+    " vec3 b=vec3(0.0);\n"
+    " b+=max(texture2D(uScene,vTexCoord+vec2(uTexel.x,0.0)).rgb-vec3(0.72),vec3(0.0));\n"
+    " b+=max(texture2D(uScene,vTexCoord-vec2(uTexel.x,0.0)).rgb-vec3(0.72),vec3(0.0));\n"
+    " b+=max(texture2D(uScene,vTexCoord+vec2(0.0,uTexel.y)).rgb-vec3(0.72),vec3(0.0));\n"
+    " b+=max(texture2D(uScene,vTexCoord-vec2(0.0,uTexel.y)).rgb-vec3(0.72),vec3(0.0));\n"
+    " b*=0.25;\n"
+    " vec3 outColor=mix(src.rgb,clamp(c,0.0,1.0),uStrength)+b*uBloom;\n"
+    " gl_FragColor=vec4(clamp(outColor,0.0,1.0),src.a);\n"
+    "}\n";
+
+static std::string Lower(const char* value) {
+    std::string out = value ? value : "";
+    std::transform(out.begin(), out.end(), out.begin(),
+        [](unsigned char c) { return (char)std::tolower(c); });
+    return out;
+}
+static GLfloat Clamp(GLfloat v, GLfloat lo, GLfloat hi) {
+    return std::max(lo, std::min(v, hi));
+}
+static void LoadConfig() {
+    if (!g_pszStorage || !*g_pszStorage) return;
+    char path[512];
+    std::snprintf(path, sizeof(path), "%sSAMP/enb_android.ini", g_pszStorage);
+    FILE* file = std::fopen(path, "r");
+    if (!file) return;
+    char line[256];
+    while (std::fgets(line, sizeof(line), file)) {
+        int enabled = 0;
+        float value = 0.0f;
+        if (std::sscanf(line, "enabled=%d", &enabled) == 1)
+            g_settings.enabled = enabled != 0;
+        else if (std::sscanf(line, "strength=%f", &value) == 1)
+            g_settings.strength = Clamp(value, 0.0f, 1.0f);
+        else if (std::sscanf(line, "bloom=%f", &value) == 1)
+            g_settings.bloom = Clamp(value, 0.0f, 0.25f);
+        else if (std::sscanf(line, "saturation=%f", &value) == 1)
+            g_settings.saturation = Clamp(value, 0.0f, 2.0f);
+        else if (std::sscanf(line, "contrast=%f", &value) == 1)
+            g_settings.contrast = Clamp(value, 0.5f, 1.8f);
+        else if (std::sscanf(line, "exposure=%f", &value) == 1)
+            g_settings.exposure = Clamp(value, 0.5f, 1.8f);
+    }
+    std::fclose(file);
+}
+static void SelectAdaptiveProfile() {
+    const std::string renderer = Lower((const char*)glGetString(GL_RENDERER));
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    const uint64_t ramBytes = (pages > 0 && pageSize > 0)
+        ? (uint64_t)pages * (uint64_t)pageSize : 0;
+    const bool lowRam = ramBytes != 0 && ramBytes <= (uint64_t)3 * 1024 * 1024 * 1024;
+    const bool oldMali = renderer.find("mali-400") != std::string::npos ||
+                         renderer.find("mali-450") != std::string::npos ||
+                         renderer.find("mali-4") != std::string::npos;
+    const bool adreno610 = renderer.find("adreno 610") != std::string::npos;
+    if (oldMali || lowRam) {
+        g_settings.strength = 0.22f; g_settings.bloom = 0.0f;
+        g_settings.saturation = 1.02f; g_settings.contrast = 1.015f;
+        g_settings.exposure = 1.0f;
+    } else if (adreno610) {
+        g_settings.strength = 0.38f; g_settings.bloom = 0.045f;
+        g_settings.saturation = 1.05f; g_settings.contrast = 1.035f;
+        g_settings.exposure = 1.0f;
+    } else {
+        g_settings.strength = 0.30f; g_settings.bloom = 0.02f;
+    }
+    LoadConfig();
+    FLog("AcroENB: GPU=%s RAM=%llu MB strength=%.2f bloom=%.3f",
+        renderer.c_str(), (unsigned long long)(ramBytes / (1024 * 1024)),
+        g_settings.strength, g_settings.bloom);
+}
+static GLuint CompileShader(GLenum type, const char* source) {
+    GLuint shader = glCreateShader(type);
+    if (!shader) return 0;
+    glShaderSource(shader, 1, &source, nullptr);
+    glCompileShader(shader);
+    GLint ok = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024] = {};
+        glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
+        FLog("AcroENB: shader compile gagal: %s", log);
+        glDeleteShader(shader);
+        return 0;
+    }
+    return shader;
+}
+static bool Initialise() {
+    if (g_initialized) return !g_failed && g_settings.enabled && g_program != 0;
+    g_initialized = true;
+    SelectAdaptiveProfile();
+    if (!g_settings.enabled) {
+        FLog("AcroENB: nonaktif dari enb_android.ini");
+        return false;
+    }
+    const GLuint vs = CompileShader(GL_VERTEX_SHADER, kVertexShader);
+    const GLuint fs = CompileShader(GL_FRAGMENT_SHADER, kFragmentShader);
+    if (!vs || !fs) {
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+        g_failed = true;
+        return false;
+    }
+    g_program = glCreateProgram();
+    glAttachShader(g_program, vs);
+    glAttachShader(g_program, fs);
+    glBindAttribLocation(g_program, 0, "aPosition");
+    glBindAttribLocation(g_program, 1, "aTexCoord");
+    glLinkProgram(g_program);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(g_program, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[1024] = {};
+        glGetProgramInfoLog(g_program, sizeof(log), nullptr, log);
+        FLog("AcroENB: program link gagal: %s", log);
+        glDeleteProgram(g_program);
+        g_program = 0;
+        g_failed = true;
+        return false;
+    }
+    g_position = glGetAttribLocation(g_program, "aPosition");
+    g_texCoord = glGetAttribLocation(g_program, "aTexCoord");
+    g_scene = glGetUniformLocation(g_program, "uScene");
+    g_texel = glGetUniformLocation(g_program, "uTexel");
+    g_strength = glGetUniformLocation(g_program, "uStrength");
+    g_bloom = glGetUniformLocation(g_program, "uBloom");
+    g_saturation = glGetUniformLocation(g_program, "uSaturation");
+    g_contrast = glGetUniformLocation(g_program, "uContrast");
+    g_exposure = glGetUniformLocation(g_program, "uExposure");
+    static const GLfloat quad[] = {
+        -1.0f,-1.0f,0.0f,0.0f, 1.0f,-1.0f,1.0f,0.0f,
+        -1.0f, 1.0f,0.0f,1.0f, 1.0f, 1.0f,1.0f,1.0f
+    };
+    GLint previousArrayBuffer = 0;
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &previousArrayBuffer);
+    glGenBuffers(1, &g_quadVbo);
+    glBindBuffer(GL_ARRAY_BUFFER, g_quadVbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, (GLuint)previousArrayBuffer);
+    glGenTextures(1, &g_sceneTexture);
+    if (!g_program || !g_quadVbo || !g_sceneTexture || g_position < 0 || g_texCoord < 0) {
+        FLog("AcroENB: inisialisasi resource gagal; efek dimatikan");
+        g_failed = true;
+        return false;
+    }
+    GLint previousActiveTexture = GL_TEXTURE0, previousTexture = 0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &previousActiveTexture);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
+    glBindTexture(GL_TEXTURE_2D, g_sceneTexture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)previousTexture);
+    glActiveTexture((GLenum)previousActiveTexture);
+    FLog("AcroENB: GLES2 post-process siap");
+    return true;
+}
+static void SaveAttrib(GLuint index, AttribState& state) {
+    glGetVertexAttribiv(index, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &state.enabled);
+    glGetVertexAttribiv(index, GL_VERTEX_ATTRIB_ARRAY_SIZE, &state.size);
+    glGetVertexAttribiv(index, GL_VERTEX_ATTRIB_ARRAY_TYPE, &state.type);
+    glGetVertexAttribiv(index, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &state.normalized);
+    glGetVertexAttribiv(index, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &state.stride);
+    glGetVertexAttribiv(index, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &state.buffer);
+    glGetVertexAttribPointerv(index, GL_VERTEX_ATTRIB_ARRAY_POINTER, &state.pointer);
+}
+static void RestoreAttrib(GLuint index, const AttribState& state) {
+    glBindBuffer(GL_ARRAY_BUFFER, (GLuint)state.buffer);
+    glVertexAttribPointer(index, state.size, (GLenum)state.type,
+        (GLboolean)state.normalized, state.stride, state.pointer);
+    if (state.enabled) glEnableVertexAttribArray(index);
+    else glDisableVertexAttribArray(index);
+}
+} // namespace
+
+void Render() {
+    if (g_failed || !Initialise()) return;
+    GLint viewport[4] = {0,0,0,0};
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    const GLint width = viewport[2], height = viewport[3];
+    if (width < 16 || height < 16) return;
+    GLint oldProgram = 0, oldActiveTexture = GL_TEXTURE0, oldTexture0 = 0;
+    GLint oldArrayBuffer = 0, oldDepthMask = GL_TRUE;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &oldProgram);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &oldActiveTexture);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &oldArrayBuffer);
+    glGetIntegerv(GL_DEPTH_WRITEMASK, &oldDepthMask);
+    const GLboolean blendWasEnabled = glIsEnabled(GL_BLEND);
+    const GLboolean depthWasEnabled = glIsEnabled(GL_DEPTH_TEST);
+    const GLboolean cullWasEnabled = glIsEnabled(GL_CULL_FACE);
+    const GLboolean scissorWasEnabled = glIsEnabled(GL_SCISSOR_TEST);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTexture0);
+    glBindTexture(GL_TEXTURE_2D, g_sceneTexture);
+    if (g_textureWidth != width || g_textureHeight != height) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0,
+            GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        g_textureWidth = width; g_textureHeight = height;
+    }
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+        viewport[0], viewport[1], width, height);
+    AttribState oldPosition, oldTexCoord;
+    SaveAttrib((GLuint)g_position, oldPosition);
+    SaveAttrib((GLuint)g_texCoord, oldTexCoord);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    glDepthMask(GL_FALSE);
+    glUseProgram(g_program);
+    glUniform1i(g_scene, 0);
+    glUniform2f(g_texel, 1.0f/(GLfloat)width, 1.0f/(GLfloat)height);
+    glUniform1f(g_strength, g_settings.strength);
+    glUniform1f(g_bloom, g_settings.bloom);
+    glUniform1f(g_saturation, g_settings.saturation);
+    glUniform1f(g_contrast, g_settings.contrast);
+    glUniform1f(g_exposure, g_settings.exposure);
+    glBindBuffer(GL_ARRAY_BUFFER, g_quadVbo);
+    glEnableVertexAttribArray((GLuint)g_position);
+    glEnableVertexAttribArray((GLuint)g_texCoord);
+    glVertexAttribPointer((GLuint)g_position, 2, GL_FLOAT, GL_FALSE, 4*sizeof(GLfloat), (const void*)0);
+    glVertexAttribPointer((GLuint)g_texCoord, 2, GL_FLOAT, GL_FALSE, 4*sizeof(GLfloat), (const void*)(2*sizeof(GLfloat)));
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    RestoreAttrib((GLuint)g_position, oldPosition);
+    RestoreAttrib((GLuint)g_texCoord, oldTexCoord);
+    glBindBuffer(GL_ARRAY_BUFFER, (GLuint)oldArrayBuffer);
+    glDepthMask((GLboolean)oldDepthMask);
+    if (blendWasEnabled) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+    if (depthWasEnabled) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+    if (cullWasEnabled) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+    if (scissorWasEnabled) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+    glUseProgram((GLuint)oldProgram);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)oldTexture0);
+    glActiveTexture((GLenum)oldActiveTexture);
+}
+} // namespace AcroENB
+
+''')
+
+p = S + '/game/hooks.cpp'
+s = rd(p)
+s = patch(s, r'#include "game/Widgets/WidgetGta\.h"',
+          '#include "game/Widgets/WidgetGta.h"\n#include "AcroENB.h"',
+          'AcroENB include')
+s = patch(s, r'//DebugModules::Render3D\(\);\s*\n\}',
+          '//DebugModules::Render3D();\n'
+          '    AcroENB::Render(); // ENB Android: post-process sebelum HUD 2D\n}',
+          'AcroENB render hook')
+wr(p, s)
+
+p = 'patches/enb_android_default.ini'
+with open(p, 'w', encoding='utf-8', newline='') as f:
+    f.write('''# AcroENB Android - GLES2 adaptive profile
+# Salin ke Android/data/com.samp.mobile/files/SAMP/enb_android.ini untuk override.
+enabled=1
+# strength: 0.0 - 1.0
+strength=0.30
+# bloom: 0.0 - 0.25
+bloom=0.025
+# saturation: 0.0 - 2.0
+saturation=1.04
+# contrast: 0.5 - 1.8
+contrast=1.025
+# exposure: 0.5 - 1.8
+exposure=1.0
+''')
+print('OK  AcroENB: modul GLES2 + hook pasca-efek + preset')
+print('SELESAI: patch AcroFix + AcroENB Android')
