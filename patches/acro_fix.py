@@ -5610,10 +5610,10 @@ s = rd(p)
 s = patch(s, r'#include "game/Widgets/WidgetGta\.h"',
           '#include "game/Widgets/WidgetGta.h"\n#include "AcroENB.h"',
           'AcroENB include')
-s = patch(s,
-          r'(CHook::CallFunction<void>\(g_libGTASA \+ \(VER_x32 \? 0x001BC20C \+ 1 : 0x24F5B8\)\); // emu_FlushAltRenderTarget\(\))',
-          r'\1\n    AcroENB::Render(); // AcroENB: setelah scene target di-flush, sebelum HUD',
-          'AcroENB render hook setelah flush')
+s = patch_keep(s,
+               r'(CHook::CallFunction<void>\(g_libGTASA \+ \(VER_x32 \? 0x001BC20C \+ 1 : 0x24F5B8\)\); // emu_FlushAltRenderTarget\(\))',
+               lambda m: m.group(1) + '\n    AcroENB::Render(); // AcroENB: setelah scene target di-flush, sebelum HUD',
+               'AcroENB render hook setelah flush')
 wr(p, s)
 
 p = 'patches/enb_android_default.ini'
