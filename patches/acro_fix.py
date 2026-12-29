@@ -5295,3 +5295,43 @@ s = patch_keep(s,
 ''', 'diag join accepted')
 wr(p, s)
 print('OK v4.35: join + disconnect diagnostics (no network behavior changes)')
+
+
+# ============================================================================================
+# # BAGIAN 74 (v4.36): join metadata + opaque server packet diagnostics
+#  - Catat metadata ClientJoin yang benar-benar akan dikirim (tanpa challenge/auth key).
+#  - Tandai paket server ID 254 yang sebelumnya terlihat membawa URL anticheat.
+#  - Tidak mengubah payload, identitas platform, respons, atau keputusan anticheat.
+# ============================================================================================
+p = S + '/net/netgame.cpp'
+s = rd(p)
+if 'ACRO_DIAG_JOIN_TX_V1' not in s:
+    s = patch_keep(
+        s,
+        r'(\tNetwork::OnRaknetRpc\(RPC_ClientJoin, bsSend\);\\n)',
+        lambda m: '\t// ACRO_DIAG_JOIN_TX_V1: metadata only; never log challenge/auth key.\\n'
+                  '\tFLog("[DIAG][JOIN_TX] protocol=%d mod=%u version=%s version_len=%u join_bits=%u",\\n'
+                  '\t\tiVersion, (unsigned)byteMod, (pSettings ? pSettings->Get().szVersion : SAMP_VERSION),\\n'
+                  '\t\t(unsigned)byteClientVerLen, (unsigned)bsSend.GetNumberOfBitsUsed());\\n' + m.group(1),
+        'diag ClientJoin metadata')
+    wr(p, s)
+
+p = S + '/net/netgame.cpp'
+s = rd(p)
+if 'ACRO_DIAG_PACKET_254_V1' not in s:
+    s = patch_keep(
+        s,
+        r'(\t\tpacketIdentifier = GetPacketID\(pkt\);\\n)',
+        lambda m: m.group(1) + '''\\t\\t// ACRO_DIAG_PACKET_254_V1: observe only; do not consume or answer opaque server packets.
+\\t\\tif (packetIdentifier == 254) {
+\\t\\t\\tstatic unsigned int s_acroOpaque254Count = 0;
+\\t\\t\\tif (s_acroOpaque254Count < 12) {
+\\t\\t\\t\\tFLog("[DIAG][SERVER_PACKET] id=254 bytes=%u tick=%u (payload left to normal dispatcher)",
+\\t\\t\\t\\t\\t(unsigned)(pkt ? pkt->length : 0), GetTickCount());
+\\t\\t\\t\\ts_acroOpaque254Count++;
+\\t\\t\\t}
+\\t\\t}
+''' + m.group(1),
+        'diag opaque server packet 254')
+    wr(p, s)
+print('OK v4.36: ClientJoin metadata + packet 254 observation only')
